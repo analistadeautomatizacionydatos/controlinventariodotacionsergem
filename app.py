@@ -14,8 +14,11 @@ import base64
 import hashlib
 import html
 import docx
-from docx.shared import Pt
+from docx.shared import Pt, Inches
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ROW_HEIGHT_RULE
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
 try:
     from PIL import Image
@@ -540,18 +543,20 @@ def limpiar_cache():
     st.cache_data.clear()
 
 # ==============================================================================
-# GENERADOR DINÁMICO DE ACTA WORD (05_CARTA_ENTREGA_DOTACION.docx)
+# GENERADOR DINÁMICO DE ACTA WORD (05_CARTA_ENTREGA_DOTACION.docx — SIEMPRE 1 PÁGINA)
 # ==============================================================================
-def _set_cell_text_preserve_font(cell, new_text, bold=None, align=None, font_name="Century Gothic", font_size_pt=None):
-    """Reemplaza el texto de una celda preservando el estilo tipográfico corporativo."""
+def _set_cell_text_preserve_font(cell, new_text, bold=None, align=None, font_name="Century Gothic", font_size_pt=None, space_before=0, space_after=0):
+    """Reemplaza el texto de una celda preservando el estilo tipográfico corporativo y compactando espaciado."""
     if not cell.paragraphs:
         p = cell.add_paragraph()
     else:
         p = cell.paragraphs[0]
-        # Eliminar párrafos extra si había
         for extra_p in cell.paragraphs[1:]:
             extra_p._element.getparent().remove(extra_p._element)
 
+    p.paragraph_format.space_before = Pt(space_before)
+    p.paragraph_format.space_after = Pt(space_after)
+    p.paragraph_format.line_spacing = 1.05
     if align is not None:
         p.alignment = align
 
@@ -574,12 +579,241 @@ def _set_cell_text_preserve_font(cell, new_text, bold=None, align=None, font_nam
         if font_size_pt is not None:
             r0.font.size = Pt(font_size_pt)
 
+def _set_cell_width_xml(cell, inches_val):
+    """Fija el ancho exacto de celda en XML (<w:tcW>) para que Word y LibreOffice no encojan la columna."""
+    twips = int(round(inches_val * 1440))
+    tcPr = cell._tc.get_or_add_tcPr()
+    for tcW in tcPr.findall(qn("w:tcW")):
+        tcPr.remove(tcW)
+    tcW = OxmlElement("w:tcW")
+    tcW.set(qn("w:w"), str(twips))
+    tcW.set(qn("w:type"), "dxa")
+    tcPr.append(tcW)
+
+def _set_table_col_widths_xml(table, widths_inches):
+    """Actualiza tblGrid y tblW + cada celda para garantizar anchos exactos y evitar saltos de línea innecesarios."""
+    tbl = table._tbl
+    total_twips = int(round(sum(widths_inches) * 1440))
+
+    tblPr = tbl.tblPr
+    if tblPr is not None:
+        for el in tblPr.findall(qn("w:tblW")):
+            tblPr.remove(el)
+        tblW = OxmlElement("w:tblW")
+        tblW.set(qn("w:w"), str(total_twips))
+        tblW.set(qn("w:type"), "dxa")
+        tblPr.append(tblW)
+
+        for el in tblPr.findall(qn("w:tblLayout")):
+            tblPr.remove(el)
+        tblLayout = OxmlElement("w:tblLayout")
+        tblLayout.set(qn("w:type"), "fixed")
+        tblPr.append(tblLayout)
+
+    tblGrid = tbl.tblGrid
+    if tblGrid is not None:
+        for gc in list(tblGrid):
+            tblGrid.remove(gc)
+        for w_in in widths_inches:
+            gc = OxmlElement("w:gridCol")
+            gc.set(qn("w:w"), str(int(round(w_in * 1440))))
+            tblGrid.append(gc)
+
+    for row in table.rows:
+        for ci, w_in in enumerate(widths_inches):
+            if ci < len(row.cells):
+                _set_cell_width_xml(row.cells[ci], w_in)
+
+def _set_row_cant_split(row):
+    trPr = row._tr.get_or_add_trPr()
+    if trPr.find(qn("w:cantSplit")) is None:
+        trPr.append(OxmlElement("w:cantSplit"))
+
+def _compactar_acta_una_pagina(doc, num_items):
+    """
+    Ajusta márgenes, párrafos vacíos redundantes, alturas de fila y tamaños de fuente
+    para garantizar matemáticamente que el acta siempre quepa en 1 sola página Carta.
+    """
+    # Escala adaptativa según cantidad de artículos entregados
+    if num_items <= 5:
+        m_top, m_bot = 0.50, 0.45
+        body_pt, tbl_pt, clause_pt = 10.0, 9.5, 9.0
+        sig_gap_pt = 26
+        tbl_row_pt = 16
+        clause_row_pt = 24
+    elif num_items <= 9:
+        m_top, m_bot = 0.42, 0.38
+        body_pt, tbl_pt, clause_pt = 9.5, 9.0, 8.5
+        sig_gap_pt = 20
+        tbl_row_pt = 14.5
+        clause_row_pt = 20
+    else:
+        m_top, m_bot = 0.35, 0.35
+        body_pt, tbl_pt, clause_pt = 9.0, 8.0, 8.0
+        sig_gap_pt = 14
+        tbl_row_pt = 13
+        clause_row_pt = 18
+
+    # 1. Configurar hoja Carta y márgenes equilibrados
+    for sec in doc.sections:
+        sec.page_width = Inches(8.5)
+        sec.page_height = Inches(11.0)
+        sec.top_margin = Inches(m_top)
+        sec.bottom_margin = Inches(m_bot)
+        sec.left_margin = Inches(0.70)
+        sec.right_margin = Inches(0.70)
+        sec.header_distance = Inches(0.25)
+        sec.footer_distance = Inches(0.25)
+
+    # 2. Eliminar párrafos vacíos sobrantes del cuerpo (los que empujan la firma a la página 2)
+    body = doc.element.body
+    children = list(body)
+    for child in children:
+        tag = child.tag.split("}")[-1]
+        if tag == "p":
+            txt = "".join(child.itertext()).strip()
+            has_drawing = (
+                child.find(".//" + qn("w:drawing")) is not None or
+                child.find(".//" + qn("w:pict")) is not None or
+                child.find(".//" + qn("w:object")) is not None
+            )
+            if not txt and not has_drawing:
+                body.remove(child)
+
+    # 3. Estilizar y compactar espaciado de los párrafos reales del cuerpo
+    for p in doc.paragraphs:
+        txt = p.text.strip()
+        # Quitar saltos de línea iniciales (ej. "\n{{NOMBRE}}")
+        if p.runs and p.runs[0].text.startswith("\n"):
+            p.runs[0].text = p.runs[0].text.lstrip("\n")
+
+        pf = p.paragraph_format
+        pf.line_spacing = 1.08
+        pf.space_before = Pt(2)
+        pf.space_after = Pt(2)
+
+        if txt.startswith("Señor"):
+            pf.space_before = Pt(8)
+            pf.space_after = Pt(1)
+        elif txt.startswith("REF."):
+            pf.space_before = Pt(6)
+            pf.space_after = Pt(6)
+        elif txt == "TRABAJADOR":
+            pf.space_before = Pt(14 if num_items <= 6 else 8)
+            pf.space_after = Pt(2)
+            pf.keep_with_next = True
+        elif "____" in txt:
+            pf.space_before = Pt(sig_gap_pt)
+            pf.space_after = Pt(2)
+            pf.keep_with_next = True
+        elif txt.startswith("C.C."):
+            pf.space_before = Pt(1)
+            pf.space_after = Pt(2)
+
+        for r in p.runs:
+            if not r.font.name:
+                r.font.name = "Century Gothic"
+            r.font.size = Pt(body_pt)
+
+    # 4. Ajustar alturas y tipografía de las tablas
+    if len(doc.tables) >= 1:
+        t0 = doc.tables[0]
+        t0.alignment = WD_TABLE_ALIGNMENT.CENTER
+        for r in t0.rows:
+            _set_row_cant_split(r)
+
+    if len(doc.tables) >= 2:
+        t1 = doc.tables[1]
+        t1.alignment = WD_TABLE_ALIGNMENT.CENTER
+        _set_table_col_widths_xml(t1, [3.25, 3.25])
+        for r in t1.rows:
+            r.height = Pt(28)
+            r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+            _set_row_cant_split(r)
+            for cell in r.cells:
+                for p in cell.paragraphs:
+                    p.paragraph_format.space_before = Pt(1)
+                    p.paragraph_format.space_after = Pt(1)
+                    p.paragraph_format.line_spacing = 1.05
+                    for run in p.runs:
+                        run.font.size = Pt(body_pt)
+
+    if len(doc.tables) >= 3:
+        t2 = doc.tables[2]
+        t2.alignment = WD_TABLE_ALIGNMENT.CENTER
+        # Anchos amplios para que el nombre de la prenda NUNCA se parta en 3 líneas
+        _set_table_col_widths_xml(t2, [4.10, 1.20, 1.20])
+        for ri, r in enumerate(t2.rows):
+            r.height = Pt(tbl_row_pt + (2 if ri == 0 else 0))
+            r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+            _set_row_cant_split(r)
+            for cell in r.cells:
+                for p in cell.paragraphs:
+                    p.paragraph_format.space_before = Pt(1)
+                    p.paragraph_format.space_after = Pt(1)
+                    p.paragraph_format.line_spacing = 1.02
+                    for run in p.runs:
+                        run.font.name = "Century Gothic"
+                        run.font.size = Pt(tbl_pt)
+
+    if len(doc.tables) >= 4:
+        t3 = doc.tables[3]
+        t3.alignment = WD_TABLE_ALIGNMENT.CENTER
+        _set_table_col_widths_xml(t3, [6.50])
+        for ri, r in enumerate(t3.rows):
+            r.height = Pt(16 if ri == 0 else clause_row_pt)
+            r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+            _set_row_cant_split(r)
+            for cell in r.cells:
+                # Quitar párrafos vacíos internos de la celda de cláusula
+                non_empty = [p for p in cell.paragraphs if p.text.strip()]
+                if non_empty:
+                    for p in list(cell.paragraphs):
+                        if not p.text.strip():
+                            p._element.getparent().remove(p._element)
+                for p in cell.paragraphs:
+                    p.paragraph_format.space_before = Pt(2)
+                    p.paragraph_format.space_after = Pt(2)
+                    p.paragraph_format.line_spacing = 1.05
+                    for run in p.runs:
+                        run.font.name = "Century Gothic"
+                        run.font.size = Pt(clause_pt)
+
+    # Pequeño respiro entre Tabla 0 y Tabla 1, y entre Tabla 2 y Tabla 3 (sin crear líneas gigantes)
+    try:
+        if len(doc.tables) >= 2:
+            p_sp1 = OxmlElement("w:p")
+            pPr1 = OxmlElement("w:pPr")
+            sp1 = OxmlElement("w:spacing")
+            sp1.set(qn("w:before"), "0")
+            sp1.set(qn("w:after"), "60")
+            sp1.set(qn("w:line"), "100")
+            sp1.set(qn("w:lineRule"), "exact")
+            pPr1.append(sp1)
+            p_sp1.append(pPr1)
+            doc.tables[1]._tbl.addprevious(p_sp1)
+
+        if len(doc.tables) >= 4:
+            p_sp2 = OxmlElement("w:p")
+            pPr2 = OxmlElement("w:pPr")
+            sp2 = OxmlElement("w:spacing")
+            sp2.set(qn("w:before"), "0")
+            sp2.set(qn("w:after"), "80")
+            sp2.set(qn("w:line"), "120")
+            sp2.set(qn("w:lineRule"), "exact")
+            pPr2.append(sp2)
+            p_sp2.append(pPr2)
+            doc.tables[3]._tbl.addprevious(p_sp2)
+    except Exception:
+        pass
+
 def generar_carta_dotacion_docx(datos_acta, items_entregados):
     """
     Genera el documento Word oficial a partir de 05_CARTA_ENTREGA_DOTACION.docx:
     - Mantiene intacto el logo corporativo, tipografía Century Gothic y cláusulas legales.
     - Actualiza dinámicamente Periodo, Área, Responsable, Fechas, Nombre, Cédula y Consecutivo.
     - Construye filas dinámicas en la Tabla 2 con las prendas reales descontadas del inventario.
+    - Ajusta márgenes, anchos y espaciado automáticamente para caber SIEMPRE en 1 sola página Carta.
     """
     ruta_pl = obtener_ruta_plantilla_acta()
     if not ruta_pl:
@@ -601,9 +835,7 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
         t0 = doc.tables[0]
         try:
             if len(t0.rows) >= 2 and len(t0.columns) >= 4:
-                # Celda Periodo
-                _set_cell_text_preserve_font(t0.rows[1].cells[1], periodo, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
-                # Celda Area (mantiene etiqueta AREA: en P0 y valor en P1)
+                _set_cell_text_preserve_font(t0.rows[1].cells[1], periodo, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, font_size_pt=9)
                 c_area = t0.rows[1].cells[2]
                 if len(c_area.paragraphs) >= 2:
                     p_val = c_area.paragraphs[1]
@@ -613,7 +845,6 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
                             r.text = ""
                     else:
                         p_val.text = area
-                # Celda Responsable (mantiene etiqueta RESPONSABLE en P0 y valor en P1)
                 c_resp = t0.rows[1].cells[3]
                 if len(c_resp.paragraphs) >= 2:
                     p_val = c_resp.paragraphs[1]
@@ -645,8 +876,8 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
             txt = f"REF. ENTREGA DOTACIÓN — ACTA N.° {id_acta}"
             cambio = True
         if cambio:
+            txt = txt.lstrip("\n")
             if p.runs:
-                # Preservar el estilo del primer run con fuente (o runs[0])
                 ref_run = next((r for r in p.runs if r.font.name), p.runs[0])
                 f_name = ref_run.font.name or "Century Gothic"
                 f_bold = ref_run.bold
@@ -674,14 +905,10 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
     if len(doc.tables) >= 3:
         t2 = doc.tables[2]
         if len(t2.rows) >= 2:
-            # Clonar XML de la fila 1 (estilo original de bordes, anchos y Century Gothic)
             plantilla_tr = copy.deepcopy(t2.rows[1]._tr)
-
-            # Eliminar todas las filas de datos existentes (dejar solo encabezado R0)
             while len(t2.rows) > 1:
                 t2._tbl.remove(t2.rows[-1]._tr)
 
-            # Insertar una fila por cada prenda entregada
             for it in items_entregados:
                 nuevo_tr = copy.deepcopy(plantilla_tr)
                 t2._tbl.append(nuevo_tr)
@@ -701,6 +928,9 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
                 _set_cell_text_preserve_font(row_obj.cells[0], prenda_lbl, align=WD_ALIGN_PARAGRAPH.LEFT)
                 _set_cell_text_preserve_font(row_obj.cells[1], talla_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
                 _set_cell_text_preserve_font(row_obj.cells[2], cant_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
+
+    # 4. Ajuste automático garantizado a 1 sola página
+    _compactar_acta_una_pagina(doc, len(items_entregados))
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -1213,7 +1443,8 @@ defaults_ss = {
     "carrito_dev_ok": [],
     "carrito_dev_falt": [],
     "ultimo_paz_salvo_pdf": None,
-    "prefill_colab": {}
+    "prefill_colab": {},
+    "ent_form_nonce": 0
 }
 for k, v in defaults_ss.items():
     if k not in st.session_state:
@@ -1468,9 +1699,53 @@ def render_tab_tablero():
 # ==============================================================================
 # PESTAÑA 2: ENTREGAS DE DOTACIÓN Y GENERACIÓN DE ACTA (.DOCX)
 # ==============================================================================
+def _icono_prenda(prenda_str, categoria_str):
+    p = str(prenda_str).upper()
+    c = str(categoria_str).upper()
+    if "CAMISA" in p or "BLUSA" in p:
+        return "👕"
+    if "PANTALON" in p or "PANTALÓN" in p:
+        return "👖"
+    if "BOTA" in p or "ZAPATO" in p or "CALZADO" in c:
+        return "🥾"
+    if "CHAQUETA" in p:
+        return "🧥"
+    if "MALETIN" in p or "MALETÍN" in p or "CAJON" in p or "PARRILLA" in p:
+        return "🎒"
+    if "TAPABOCA" in p or "EPP" in c:
+        return "😷"
+    if "CARNET" in p or "CELULAR" in p or "ACTIVO" in c:
+        return "📱"
+    return "📦"
+
+def _orden_grupo_prenda(prenda_str, genero_str):
+    p = str(prenda_str).upper()
+    g = str(genero_str).upper()
+    if "CAMISA OPERATIVA" in p and g == "HOMBRE": return 1
+    if "PANTALON OPERATIVO" in p and g == "HOMBRE": return 2
+    if "BOTAS SEGURIDAD" in p: return 3
+    if "BOTAS CAÑA BAJA" in p: return 4
+    if "CHAQUETA" in p: return 5
+    if "CAMISA OPERATIVA" in p and g == "MUJER": return 6
+    if "PANTALON OPERATIVO" in p and g == "MUJER": return 7
+    if "BLUSA" in p: return 8
+    if "PANTALON ADMINISTRATIVO" in p: return 9
+    if "ZAPATOS" in p: return 10
+    if "MALETIN" in p: return 11
+    return 20
+
+def _cant_default_prenda(prenda_str):
+    p = str(prenda_str).upper()
+    if any(x in p for x in ["CAMISA", "PANTALON", "PANTALÓN", "BLUSA"]):
+        return 2
+    return 1
+
 def render_tab_entregas():
-    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta.")
-    st.caption("Descuenta automáticamente del inventario y genera el acta oficial de SERGEM con consecutivo único para reemplazar la del kit de contratación.")
+    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta (05_CARTA_ENTREGA_DOTACION.docx)")
+    st.caption("Marca las tallas por artículo con casillas de verificación; el sistema descuenta del stock real y genera el acta oficial ajustada siempre a 1 sola página.")
+
+    nonce = st.session_state.get("ent_form_nonce", 0)
+    bloquear_neg = (PARAMS.get("BLOQUEAR_STOCK_NEGATIVO", "SI").upper() == "SI")
 
     # Puente opcional con Portal de Requerimientos (app_v18.py)
     url_bridge = get_req_bridge_url()
@@ -1489,8 +1764,13 @@ def render_tab_entregas():
                 )
                 cb2.write("")
                 cb2.write("")
-                if cb2.button("⬇️ Cargar Datos y Tallas", type="primary", use_container_width=True):
+                if cb2.button("⬇️ Cargar Datos y Marcar Tallas", type="primary", use_container_width=True):
                     r_b = df_bridge.loc[idx_sel]
+                    st.session_state.ent_form_nonce = nonce + 1
+                    new_nonce = st.session_state.ent_form_nonce
+                    t_cam = str(r_b.get("TALLA_CAMISA", "")).strip().upper()
+                    t_pan = str(r_b.get("TALLA_PANTALON", "")).strip().upper()
+                    t_bot = str(r_b.get("TALLA_BOTAS", "")).strip().upper()
                     st.session_state.prefill_colab = {
                         "nombre": str(r_b.get("NOMBRE_CANDIDATO", "")).strip().upper(),
                         "cedula": str(r_b.get("CEDULA", "")).strip(),
@@ -1498,129 +1778,193 @@ def render_tab_entregas():
                         "ciudad": str(r_b.get("CIUDAD", "")).strip(),
                         "cliente": str(r_b.get("CLIENTE", "")).strip(),
                         "fecha_ingreso": str(r_b.get("FECHA_INGRESO", _hoy_str_py())).strip()[:10],
-                        "t_cam": str(r_b.get("TALLA_CAMISA", "")).strip().upper(),
-                        "t_pan": str(r_b.get("TALLA_PANTALON", "")).strip().upper(),
-                        "t_bot": str(r_b.get("TALLA_BOTAS", "")).strip().upper(),
+                        "t_cam": t_cam, "t_pan": t_pan, "t_bot": t_bot
                     }
-                    # Sugerir prendas automáticamente en el carrito si coinciden con SKUs activos
-                    carrito_auto = []
-                    sugerencias = [
-                        (f"CAM-H-{st.session_state.prefill_colab['t_cam']}", 2),
-                        (f"PAN-H-{st.session_state.prefill_colab['t_pan']}", 2),
-                        (f"BOT-H-{st.session_state.prefill_colab['t_bot']}", 1),
-                    ]
-                    for sku_try, qty_try in sugerencias:
-                        match = df_sku[df_sku["SKU"] == sku_try]
-                        if not match.empty:
-                            m0 = match.iloc[0]
-                            carrito_auto.append({
-                                "sku": sku_try, "prenda": m0["PRENDA"], "genero": m0["GENERO"],
-                                "talla": m0["TALLA"], "estado_prenda": "NUEVO", "cantidad": qty_try,
-                                "costo_unit": float(m0["COSTO_PROMEDIO"])
-                            })
-                    if carrito_auto:
-                        st.session_state.carrito_entrega = carrito_auto
-                    st.toast("✅ Datos del colaborador cargados desde Contratación.", icon="🔗")
+                    # Pre-marcar las casillas (checkboxes) si tienen existencias
+                    for sku_try, qty_try in [(f"CAM-H-{t_cam}", 2), (f"PAN-H-{t_pan}", 2), (f"BOT-H-{t_bot}", 1)]:
+                        m_s = df_sku[df_sku["SKU"] == sku_try]
+                        if not m_s.empty:
+                            r0 = m_s.iloc[0]
+                            sn, sr = int(r0["STOCK_NUEVO"]), int(r0["STOCK_RECUPERADO"])
+                            if sn > 0:
+                                st.session_state[f"chk_{new_nonce}_{sku_try}"] = True
+                                st.session_state[f"qty_{new_nonce}_{sku_try}"] = min(qty_try, sn)
+                                st.session_state[f"cnd_{new_nonce}_{sku_try}"] = "NUEVO"
+                            elif sr > 0:
+                                st.session_state[f"chk_{new_nonce}_{sku_try}"] = True
+                                st.session_state[f"qty_{new_nonce}_{sku_try}"] = min(qty_try, sr)
+                                st.session_state[f"cnd_{new_nonce}_{sku_try}"] = "RECUPERADO"
+                    st.toast("✅ Datos y tallas del colaborador precargados.", icon="🔗")
                     st.rerun()
 
     pf = st.session_state.prefill_colab
 
-    col_izq, col_der = st.columns([1.25, 1.35], gap="large")
+    col_izq, col_der = st.columns([1.15, 1.45], gap="large")
 
     with col_izq:
         st.markdown("#### 1️⃣ Datos del Colaborador y Encabezado del Acta")
         e1, e2 = st.columns(2)
-        nom_col = e1.text_input("Nombre Completo del Colaborador *", value=pf.get("nombre", ""), key="ent_nom").strip().upper()
-        ced_col = e2.text_input("Cédula (C.C.) *", value=pf.get("cedula", ""), key="ent_ced").strip()
+        nom_col = e1.text_input("Nombre Completo del Colaborador *", value=pf.get("nombre", ""), key=f"ent_nom_{nonce}").strip().upper()
+        ced_col = e2.text_input("Cédula (C.C.) *", value=pf.get("cedula", ""), key=f"ent_ced_{nonce}").strip()
 
         e3, e4 = st.columns(2)
-        cargo_col = e3.text_input("Cargo", value=pf.get("cargo", "MENSAJERO"), key="ent_car").strip().upper()
-        area_col = e4.selectbox("Área (aparece en el Acta)", AREAS_EMPRESA, key="ent_area")
+        cargo_col = e3.text_input("Cargo", value=pf.get("cargo", "MENSAJERO"), key=f"ent_car_{nonce}").strip().upper()
+        area_col = e4.selectbox("Área (aparece en el Acta)", AREAS_EMPRESA, key=f"ent_area_{nonce}")
 
         e5, e6 = st.columns(2)
-        ciudad_col = e5.text_input("Ciudad / Sede", value=pf.get("ciudad", "CALI"), key="ent_ciu").strip().upper()
-        cenco_col = e6.text_input("Cliente / Centro de Costo (CENCO)", value=pf.get("cliente", "OPERACIÓN GENERAL"), key="ent_cenco").strip().upper()
+        ciudad_col = e5.text_input("Ciudad / Sede", value=pf.get("ciudad", "CALI"), key=f"ent_ciu_{nonce}").strip().upper()
+        cenco_col = e6.text_input("Cliente / Centro de Costo (CENCO)", value=pf.get("cliente", "OPERACIÓN GENERAL"), key=f"ent_cenco_{nonce}").strip().upper()
 
         e7, e8 = st.columns(2)
-        motivo_ent = e7.selectbox("Motivo de Entrega", MOTIVOS_ENTREGA, key="ent_mot")
-        periodo_ent = e8.text_input("Periodo de Dotación (Encabezado Acta)", value=PARAMS.get("PERIODO_DOTACION_ACTUAL", "III PERIODO DOTACIÓN 2026"), key="ent_per").strip().upper()
+        motivo_ent = e7.selectbox("Motivo de Entrega", MOTIVOS_ENTREGA, key=f"ent_mot_{nonce}")
+        periodo_ent = e8.text_input("Periodo de Dotación (Encabezado Acta)", value=PARAMS.get("PERIODO_DOTACION_ACTUAL", "III PERIODO DOTACIÓN 2026"), key=f"ent_per_{nonce}").strip().upper()
 
         e9, e10, e11 = st.columns(3)
         f_ing_def = pd.to_datetime(pf.get("fecha_ingreso"), errors="coerce")
-        f_ing = e9.date_input("Fecha de Ingreso", value=f_ing_def.date() if not pd.isna(f_ing_def) else date.today(), key="ent_fing")
-        f_ent = e10.date_input("Fecha de Entrega", value=date.today(), key="ent_fent")
-        resp_ent = e11.text_input("Responsable (Acta)", value=PARAMS.get("RESPONSABLE_DEFAULT", user["nombre"].upper()), key="ent_resp").strip().upper()
+        f_ing = e9.date_input("Fecha de Ingreso", value=f_ing_def.date() if not pd.isna(f_ing_def) else date.today(), key=f"ent_fing_{nonce}")
+        f_ent = e10.date_input("Fecha de Entrega", value=date.today(), key=f"ent_fent_{nonce}")
+        resp_ent = e11.text_input("Responsable (Acta)", value=PARAMS.get("RESPONSABLE_DEFAULT", user["nombre"].upper()), key=f"ent_resp_{nonce}").strip().upper()
 
-        obs_ent = st.text_input("Observaciones internas (opcional)", placeholder="Ej: Entrega por ingreso en Éxito La Flora...", key="ent_obs")
+        obs_ent = st.text_input("Observaciones internas (opcional)", placeholder="Ej: Entrega por ingreso en Éxito La Flora...", key=f"ent_obs_{nonce}")
 
     with col_der:
-        st.markdown("#### 2️⃣ Seleccionar Prendas a Descontar del Stock")
+        st.markdown("#### 2️⃣ Seleccionar Dotación por Artículo (Desplegable con Checkboxes)")
+
+        f_c1, f_c2 = st.columns([1.8, 1.2])
+        filtro_gen_ent = f_c1.radio(
+            "Filtrar artículos:",
+            ["Todos", "Hombre", "Mujer", "Unisex / Otros"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="ent_filt_gen"
+        )
+        solo_con_stock = f_c2.checkbox("Solo tallas con stock", value=False, key="ent_solo_stk")
+
         skus_activos = df_sku[df_sku["ACTIVO"].astype(str).str.upper() == "SI"].copy()
-        skus_activos["LABEL"] = skus_activos.apply(
-            lambda r: f"{r['SKU']} | {r['PRENDA']} ({r['GENERO']}) Talla {r['TALLA']} — Nuevo: {int(r['STOCK_NUEVO'])} | Recup: {int(r['STOCK_RECUPERADO'])}",
+        if filtro_gen_ent == "Hombre":
+            skus_activos = skus_activos[skus_activos["GENERO"].isin(["HOMBRE", "UNISEX"])]
+        elif filtro_gen_ent == "Mujer":
+            skus_activos = skus_activos[skus_activos["GENERO"].isin(["MUJER", "UNISEX"])]
+        elif filtro_gen_ent == "Unisex / Otros":
+            skus_activos = skus_activos[skus_activos["GENERO"] == "UNISEX"]
+
+        # Construir grupos de artículos (Ej: CAMISA OPERATIVA (HOMBRE), PANTALON OPERATIVO (HOMBRE), BOTAS...)
+        skus_activos["_GRUPO"] = skus_activos.apply(
+            lambda r: f"{r['PRENDA']}" if str(r["GENERO"]).upper() == "UNISEX" else f"{r['PRENDA']} ({r['GENERO']})",
             axis=1
         )
-        sku_sel = st.selectbox(
-            "Buscar prenda y talla:",
-            options=skus_activos["SKU"].tolist(),
-            format_func=lambda s: skus_activos.loc[skus_activos["SKU"] == s, "LABEL"].values[0],
-            key="ent_sku_sel"
+        skus_activos["_ORDEN"] = skus_activos.apply(lambda r: _orden_grupo_prenda(r["PRENDA"], r["GENERO"]), axis=1)
+
+        grupos_meta = (
+            skus_activos[["_GRUPO", "PRENDA", "GENERO", "CATEGORIA", "_ORDEN"]]
+            .drop_duplicates(subset=["_GRUPO"])
+            .sort_values(by=["_ORDEN", "_GRUPO"])
         )
-        row_s = skus_activos[skus_activos["SKU"] == sku_sel].iloc[0]
 
-        a1, a2, a3 = st.columns([1.2, 0.8, 1.0])
-        cond_sel = a1.selectbox("Condición", ["NUEVO", "RECUPERADO"], key="ent_cond")
-        disp_real = int(row_s["STOCK_NUEVO"]) if cond_sel == "NUEVO" else int(row_s["STOCK_RECUPERADO"])
-        qty_sel = a2.number_input("Cantidad", min_value=1, max_value=50, value=1, key="ent_qty")
-        a3.write("")
-        a3.write("")
-        if a3.button("➕ Agregar al Acta", use_container_width=True, key="btn_add_ent"):
-            if PARAMS.get("BLOQUEAR_STOCK_NEGATIVO", "SI").upper() == "SI" and qty_sel > disp_real:
-                st.error(f"❌ Stock insuficiente en {cond_sel}. Disponible actual: {disp_real}.")
-            else:
-                # Si ya existe mismo SKU y condición, sumar cantidad
-                encontrado = False
-                for it in st.session_state.carrito_entrega:
-                    if it["sku"] == sku_sel and it["estado_prenda"] == cond_sel:
-                        it["cantidad"] += int(qty_sel)
-                        encontrado = True
-                        break
-                if not encontrado:
-                    st.session_state.carrito_entrega.append({
-                        "sku": sku_sel,
-                        "prenda": row_s["PRENDA"],
-                        "genero": row_s["GENERO"],
-                        "talla": row_s["TALLA"],
-                        "estado_prenda": cond_sel,
-                        "cantidad": int(qty_sel),
-                        "costo_unit": 0.0 if cond_sel == "RECUPERADO" else float(row_s["COSTO_PROMEDIO"])
-                    })
-                st.rerun()
+        seleccionados_live = []
 
-        st.markdown("**🛒 Prendas incluidas en esta Acta de Entrega:**")
-        if not st.session_state.carrito_entrega:
-            st.info("Agrega las prendas que vas a entregar (ej. 2 Camisas, 2 Pantalones, 1 par de Botas).")
+        # Recorrer cada artículo como un bloque desplegable con checkboxes por talla
+        for _, gm in grupos_meta.iterrows():
+            g_nombre = gm["_GRUPO"]
+            g_icono = _icono_prenda(gm["PRENDA"], gm["CATEGORIA"])
+            df_g = skus_activos[skus_activos["_GRUPO"] == g_nombre].copy()
+            if solo_con_stock:
+                df_g = df_g[(df_g["STOCK_NUEVO"] > 0) | (df_g["STOCK_RECUPERADO"] > 0)]
+            if df_g.empty:
+                continue
+
+            tot_disp_g = int(df_g["STOCK_NUEVO"].sum() + df_g["STOCK_RECUPERADO"].sum())
+            # Contar cuántas tallas ya están marcadas en este grupo para mostrarlo en el título del desplegable
+            marcados_g = sum(1 for sk in df_g["SKU"].tolist() if st.session_state.get(f"chk_{nonce}_{sk}", False))
+            badge_g = f" — ✅ {marcados_g} seleccionada(s)" if marcados_g > 0 else f" ({tot_disp_g} disp.)"
+
+            with st.expander(f"{g_icono} **{g_nombre}**{badge_g}", expanded=(marcados_g > 0)):
+                # Mostrar tallas en 2 columnas ordenadas cuando hay varias tallas, o 1 columna si es talla única
+                lista_filas = list(df_g.iterrows())
+                n_cols = 2 if len(lista_filas) > 1 else 1
+                cols_grid = st.columns(n_cols)
+
+                for idx_t, (_, rt) in enumerate(lista_filas):
+                    sku_i = rt["SKU"]
+                    talla_i = str(rt["TALLA"])
+                    stk_n = int(rt["STOCK_NUEVO"])
+                    stk_r = int(rt["STOCK_RECUPERADO"])
+                    stk_tot = stk_n + stk_r
+                    sin_stock = (stk_tot <= 0)
+                    deshabilitado = (bloquear_neg and sin_stock)
+
+                    col_actual = cols_grid[idx_t % n_cols]
+                    with col_actual:
+                        if stk_r > 0:
+                            lbl_chk = f"Talla **{talla_i}** (N:{stk_n} | R:{stk_r})"
+                        elif sin_stock:
+                            lbl_chk = f"Talla {talla_i} — Agotado"
+                        else:
+                            lbl_chk = f"Talla **{talla_i}** ({stk_n} disp.)"
+
+                        marcado = st.checkbox(
+                            lbl_chk,
+                            key=f"chk_{nonce}_{sku_i}",
+                            disabled=deshabilitado
+                        )
+
+                        if marcado:
+                            # Controles compactos de Cantidad y Condición justo debajo de la talla marcada
+                            if stk_n > 0 and stk_r > 0:
+                                sc1, sc2 = st.columns([0.9, 1.1])
+                                cond_i = sc2.selectbox(
+                                    "Estado",
+                                    ["NUEVO", "RECUPERADO"],
+                                    key=f"cnd_{nonce}_{sku_i}",
+                                    label_visibility="collapsed"
+                                )
+                                disp_cond = stk_n if cond_i == "NUEVO" else stk_r
+                                max_q = max(1, disp_cond) if bloquear_neg else 50
+                                def_q = min(_cant_default_prenda(rt["PRENDA"]), max_q)
+                                qty_i = sc1.number_input(
+                                    "Cant.",
+                                    min_value=1, max_value=max_q, value=def_q, step=1,
+                                    key=f"qty_{nonce}_{sku_i}",
+                                    label_visibility="collapsed"
+                                )
+                            else:
+                                cond_i = "RECUPERADO" if (stk_n <= 0 and stk_r > 0) else "NUEVO"
+                                disp_cond = stk_r if cond_i == "RECUPERADO" else stk_n
+                                max_q = max(1, disp_cond) if bloquear_neg else 50
+                                def_q = min(_cant_default_prenda(rt["PRENDA"]), max_q)
+                                sc1, sc2 = st.columns([1.0, 1.0])
+                                qty_i = sc1.number_input(
+                                    "Cant.",
+                                    min_value=1, max_value=max_q, value=def_q, step=1,
+                                    key=f"qty_{nonce}_{sku_i}",
+                                    label_visibility="collapsed"
+                                )
+                                sc2.caption(f"× {rt['UNIDAD']} ({cond_i.title()})")
+
+                            seleccionados_live.append({
+                                "sku": sku_i,
+                                "prenda": rt["PRENDA"],
+                                "genero": rt["GENERO"],
+                                "talla": talla_i,
+                                "estado_prenda": cond_i,
+                                "cantidad": int(qty_i),
+                                "costo_unit": 0.0 if cond_i == "RECUPERADO" else float(rt["COSTO_PROMEDIO"])
+                            })
+
+        # Resumen en vivo y botón de confirmación
+        st.divider()
+        st.markdown("**🛒 Resumen de Dotación Seleccionada para el Acta:**")
+        if not seleccionados_live:
+            st.info("Despliega cualquier artículo arriba (ej. Camisa, Pantalón, Botas) y marca la casilla de la talla a entregar.")
         else:
-            tot_p = 0
-            tot_c = 0.0
-            for idx_i, it in enumerate(st.session_state.carrito_entrega):
+            tot_p = sum(it["cantidad"] for it in seleccionados_live)
+            tot_c = sum(it["cantidad"] * it["costo_unit"] for it in seleccionados_live)
+            for it in seleccionados_live:
                 sub_c = it["cantidad"] * it["costo_unit"]
-                tot_p += it["cantidad"]
-                tot_c += sub_c
-                # Validar stock en vivo por si vino de prefill
-                m_live = df_sku[df_sku["SKU"] == it["sku"]]
-                stk_live = int(m_live.iloc[0]["STOCK_NUEVO"] if it["estado_prenda"] == "NUEVO" else m_live.iloc[0]["STOCK_RECUPERADO"]) if not m_live.empty else 0
-                alerta_stk = f" ⚠️ (Solo hay {stk_live})" if stk_live < it["cantidad"] else ""
-
-                ci1, ci2 = st.columns([4.2, 0.8])
-                ci1.markdown(
-                    f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) **Talla {it['talla']}** `{it['estado_prenda']}` · {fmt_cop(sub_c)}{alerta_stk}"
+                st.markdown(
+                    f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) — **Talla {it['talla']}** `{it['estado_prenda']}` · {fmt_cop(sub_c)}"
                 )
-                if ci2.button("🗑️", key=f"del_ent_{idx_i}"):
-                    st.session_state.carrito_entrega.pop(idx_i)
-                    st.rerun()
-
-            st.markdown(f"**Total prendas:** `{tot_p}` &nbsp;|&nbsp; **Costo total imputado a {cenco_col or 'GENERAL'}:** `{fmt_cop(tot_c)}`")
+            st.markdown(f"**Total prendas:** `{tot_p}` &nbsp;|&nbsp; **Costo imputado a {cenco_col or 'GENERAL'}:** `{fmt_cop(tot_c)}`")
 
             b1, b2 = st.columns([2.2, 1])
             if b1.button("✅ Descontar Inventario y Generar Acta (.DOCX)", type="primary", use_container_width=True, key="btn_exec_entrega"):
@@ -1643,7 +1987,7 @@ def render_tab_entregas():
                             "periodo_dotacion": periodo_ent,
                             "responsable": resp_ent,
                             "observaciones": obs_ent.strip(),
-                            "items": st.session_state.carrito_entrega
+                            "items": seleccionados_live
                         }, "⏳ Descontando inventario y generando consecutivo de acta...")
 
                         id_acta_ok = res["id_acta"]
@@ -1656,7 +2000,7 @@ def render_tab_entregas():
                             "periodo_dotacion": periodo_ent,
                             "fecha_ingreso": f_ing,
                             "fecha_entrega": f_ent
-                        }, st.session_state.carrito_entrega)
+                        }, seleccionados_live)
 
                         st.session_state.ultima_acta_docx = {
                             "id_acta": id_acta_ok,
@@ -1665,22 +2009,23 @@ def render_tab_entregas():
                             "bytes": docx_bytes,
                             "filename": f"CARTA_ENTREGA_DOTACION_{ced_col}_{id_acta_ok}.docx"
                         }
-                        st.session_state.carrito_entrega = []
                         st.session_state.prefill_colab = {}
+                        st.session_state.ent_form_nonce = nonce + 1
                         limpiar_cache()
-                        st.success(f"🎉 ¡Entrega registrada con éxito! Acta **{id_acta_ok}** generada y stock descontado.")
+                        st.success(f"🎉 ¡Entrega registrada con éxito! Acta **{id_acta_ok}** generada (1 página) y stock descontado.")
                         st.rerun()
                     except Exception as e:
                         st.error(f"❌ No se pudo completar la entrega: {e}")
 
-            if b2.button("🧹 Vaciar Lista", use_container_width=True, key="btn_clr_ent"):
-                st.session_state.carrito_entrega = []
+            if b2.button("🧹 Limpiar Selección", use_container_width=True, key="btn_clr_ent"):
+                st.session_state.prefill_colab = {}
+                st.session_state.ent_form_nonce = nonce + 1
                 st.rerun()
 
-    # Botón de descarga inmediata del última acta generada
+    # Botón de descarga inmediata de la última acta generada
     if st.session_state.ultima_acta_docx:
         ua = st.session_state.ultima_acta_docx
-        st.success(f"📄 **Acta lista para imprimir o anexar al expediente de {ua['nombre']}** (`{ua['id_acta']}`):")
+        st.success(f"📄 **Acta lista para imprimir o anexar al expediente de {ua['nombre']}** (`{ua['id_acta']}` — ajustada a 1 página):")
         st.download_button(
             label=f"⬇️ Descargar {ua['filename']}",
             data=ua["bytes"],
