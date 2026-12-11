@@ -1554,7 +1554,7 @@ if st.session_state.inv_user is None:
         </div>
         """, unsafe_allow_html=True)
         with st.form("login_inv_form"):
-            u_in = st.text_input("Usuario", placeholder="").strip().lower()
+            u_in = st.text_input("Usuario", placeholder="digite su usuario").strip().lower()
             p_in = st.text_input("PIN / Contraseña", type="password", placeholder="••••")
             if st.form_submit_button("Ingresar al Sistema", type="primary", use_container_width=True):
                 if u_in in usuarios_activos and str(p_in).strip() == str(usuarios_activos[u_in]["pin"]).strip():
