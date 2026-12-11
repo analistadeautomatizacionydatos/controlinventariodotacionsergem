@@ -6,6 +6,7 @@ from datetime import datetime, date, timedelta
 import time
 import os
 import re
+import unicodedata
 import io
 import json
 import copy
@@ -54,11 +55,55 @@ except Exception:
 ICON_PATH = "sergem.ico" if os.path.exists("sergem.ico") else "📦"
 LOGO_PATH = "sergemLogo.png" if os.path.exists("sergemLogo.png") else None
 
-def obtener_ruta_plantilla_acta():
+CIUDADES_RETIRO_PRESENCIAL_CALI = {"CALI", "JAMUNDI", "YUMBO", "PALMIRA"}
+CONDICIONES_FISICAS_DEV = ["BUENO", "INTERMEDIO", "DETERIORADO"]
+
+def _normalizar_sin_tildes(texto):
+    s = unicodedata.normalize("NFKD", str(texto or "").strip().upper())
+    return "".join(ch for ch in s if not unicodedata.combining(ch))
+
+def requiere_despacho_intermunicipal(ciudad_str):
+    """Retorna True si la ciudad es diferente a Cali, Jamundí, Yumbo o Palmira (requiere envío por terminal)."""
+    norm = _normalizar_sin_tildes(ciudad_str)
+    if not norm:
+        return False
+    # Tomar nombre base de ciudad (ej: "CALI - VALLE" -> "CALI")
+    base = re.split(r"[-/,()]", norm)[0].strip()
+    return base not in CIUDADES_RETIRO_PRESENCIAL_CALI
+
+def obtener_ruta_plantilla_acta(es_servicios=False):
+    if es_servicios:
+        for cand in [
+            "06_CARTA_ENTREGA_DOTACION_SERVICIOS.docx",
+            os.path.join("plantillas", "06_CARTA_ENTREGA_DOTACION_SERVICIOS.docx"),
+            "CARTA ENTREGA DOTACION X SERVICIOS.docx"
+        ]:
+            if os.path.exists(cand):
+                return cand
     for cand in [
         "05_CARTA_ENTREGA_DOTACION.docx",
         os.path.join("plantillas", "05_CARTA_ENTREGA_DOTACION.docx"),
         "CARTA ENTREGA DOTACION.docx"
+    ]:
+        if os.path.exists(cand):
+            return cand
+    return None
+
+def obtener_ruta_plantilla_devolucion():
+    for cand in [
+        "07_CARTA_DEVOLUCION_DOTACION.docx",
+        os.path.join("plantillas", "07_CARTA_DEVOLUCION_DOTACION.docx"),
+        "CARTA DEVOLUCION DOTACION.docx"
+    ]:
+        if os.path.exists(cand):
+            return cand
+    return None
+
+def obtener_ruta_plantilla_rotulo():
+    for cand in [
+        "08_ROTULO_DESPACHO_INTERMUNICIPAL.docx",
+        os.path.join("plantillas", "08_ROTULO_DESPACHO_INTERMUNICIPAL.docx"),
+        "TERMINAL CALI.docx"
     ]:
         if os.path.exists(cand):
             return cand
@@ -544,7 +589,7 @@ def limpiar_cache():
     st.cache_data.clear()
 
 # ==============================================================================
-# GENERADOR DINÁMICO DE ACTA WORD (05_CARTA_ENTREGA_DOTACION.docx)
+# GENERADORES DINÁMICOS DE DOCUMENTOS WORD (05, 06, 07 Y 08)
 # Detección automática de desborde: conserva el diseño amplio original si ya cabe
 # en 1 hoja, y solo ajusta progresivamente lo mínimo necesario si pasaría a 2 hojas.
 # ==============================================================================
@@ -682,10 +727,7 @@ def _estimar_altura_p_pt(p_el, default_font_pt=11.0, default_after_pt=8.0, col_w
     return sb_pt + sa_pt + (n_lines * line_h)
 
 def _estimar_altura_acta_pt(doc):
-    """
-    Calcula la altura vertical estimada (en puntos) del acta completa y la compara
-    contra la altura útil de 1 página tamaño Carta (con colchón de seguridad de 34pt).
-    """
+    """Calcula la altura vertical estimada (en pt) del documento y la compara contra 1 página Carta."""
     sec = doc.sections[0]
     usable_h_pt = (sec.page_height.inches - sec.top_margin.inches - sec.bottom_margin.inches) * 72.0
     usable_w_in = sec.page_width.inches - sec.left_margin.inches - sec.right_margin.inches
@@ -700,7 +742,6 @@ def _estimar_altura_acta_pt(doc):
             t = doc.tables[tbl_idx]
             tbl_idx += 1
             if tbl_idx == 1:
-                # Tabla 0 (encabezado con logo fusionado verticalmente)
                 total_h += 58.0
                 continue
             for row in t.rows:
@@ -723,7 +764,7 @@ def _estimar_altura_acta_pt(doc):
     return total_h, usable_h_pt, safe_limit
 
 def _quitar_parrafos_vacios_finales(doc):
-    """Elimina párrafos vacíos al final del acta (después de C.C.) que generan una 2ª página en blanco."""
+    """Elimina párrafos vacíos al final del documento que generan una 2ª página en blanco."""
     body = doc.element.body
     for child in reversed(list(body)):
         tag = child.tag.split("}")[-1]
@@ -737,9 +778,12 @@ def _quitar_parrafos_vacios_finales(doc):
                 continue
         break
 
-def _encontrar_parrafos_vacios_entre_t3_y_firma(doc):
-    """Localiza los párrafos vacíos ubicados entre la Tabla 3 (cláusulas) y 'TRABAJADOR'."""
+def _encontrar_parrafos_vacios_despues_ultima_tabla(doc):
+    """Localiza los párrafos vacíos ubicados entre la última tabla y el bloque de firma."""
     body = doc.element.body
+    total_tbls = len(doc.tables)
+    if total_tbls == 0:
+        return []
     vacios = []
     tbl_count = 0
     en_zona = False
@@ -747,7 +791,7 @@ def _encontrar_parrafos_vacios_entre_t3_y_firma(doc):
         tag = child.tag.split("}")[-1]
         if tag == "tbl":
             tbl_count += 1
-            if tbl_count == 4:
+            if tbl_count == total_tbls:
                 en_zona = True
             continue
         if en_zona and tag == "p":
@@ -757,39 +801,39 @@ def _encontrar_parrafos_vacios_entre_t3_y_firma(doc):
             vacios.append(child)
     return vacios
 
-def _ajustar_acta_si_supera_una_pagina(doc):
+def _ajustar_documento_si_supera_una_pagina(doc, idx_tabla_articulos=2, widths_articulos=(3.90, 1.05, 1.05), idx_tabla_clausulas=3):
     """
-    Detecta si el acta terminaría generándose en 2 hojas.
-    - Si YA cabe en 1 hoja con el diseño original, NO la comprime ni la amontona.
+    Detecta si el documento terminaría generándose en 2 hojas.
+    - Si YA cabe en 1 hoja con el diseño original, NO lo comprime ni lo amontona.
     - Solo si detecta desborde a la 2ª hoja, aplica recortes suaves y progresivos
       (deteniéndose apenas cabe cómodamente en 1 sola hoja).
     """
     _quitar_parrafos_vacios_finales(doc)
 
-    # Asegurar ancho suficiente en Tabla 2 para que cada artículo ocupe 1 solo renglón limpio
-    if len(doc.tables) >= 3:
-        t2 = doc.tables[2]
-        t2.alignment = WD_TABLE_ALIGNMENT.CENTER
-        _set_table_col_widths_xml(t2, [3.90, 1.05, 1.05])
-        for r in t2.rows:
+    if idx_tabla_articulos is not None and len(doc.tables) > idx_tabla_articulos:
+        t_art = doc.tables[idx_tabla_articulos]
+        t_art.alignment = WD_TABLE_ALIGNMENT.CENTER
+        _set_table_col_widths_xml(t_art, list(widths_articulos))
+        for r in t_art.rows:
             _set_row_cant_split(r)
-    if len(doc.tables) >= 4:
-        t3 = doc.tables[3]
-        t3.alignment = WD_TABLE_ALIGNMENT.CENTER
-        for r in t3.rows:
+
+    if idx_tabla_clausulas is not None and len(doc.tables) > idx_tabla_clausulas:
+        t_cla = doc.tables[idx_tabla_clausulas]
+        t_cla.alignment = WD_TABLE_ALIGNMENT.CENTER
+        for r in t_cla.rows:
             _set_row_cant_split(r)
 
     for p in doc.paragraphs:
         t_p = p.text.strip()
-        if t_p == "TRABAJADOR" or "____" in t_p:
+        if t_p in ("TRABAJADOR", "FIRMA TRABAJADOR:") or "____" in t_p:
             p.paragraph_format.keep_with_next = True
 
     est_h, usable_h, safe_lim = _estimar_altura_acta_pt(doc)
     if est_h <= safe_lim:
         return
 
-    # PASO 1 (Suave): Recortar uno a uno los 6 espacios vacíos sobrantes antes de TRABAJADOR (deja mínimo 2)
-    vacios_firma = _encontrar_parrafos_vacios_entre_t3_y_firma(doc)
+    # PASO 1 (Suave): Recortar uno a uno los espacios vacíos sobrantes antes de la firma (deja mínimo 2)
+    vacios_firma = _encontrar_parrafos_vacios_despues_ultima_tabla(doc)
     while len(vacios_firma) > 2 and est_h > safe_lim:
         el_rm = vacios_firma.pop()
         el_rm.getparent().remove(el_rm)
@@ -797,16 +841,16 @@ def _ajustar_acta_si_supera_una_pagina(doc):
     if est_h <= safe_lim:
         return
 
-    # PASO 2 (Moderado): Relajar ligeramente márgenes (0.98" -> 0.76") y limpiar línea vacía interna de Tabla 3
+    # PASO 2 (Moderado): Relajar ligeramente márgenes (0.98" -> 0.76") y limpiar línea vacía interna de cláusulas
     for sec in doc.sections:
         sec.top_margin = Inches(0.76)
         sec.bottom_margin = Inches(0.70)
         sec.left_margin = Inches(1.00)
         sec.right_margin = Inches(1.00)
 
-    if len(doc.tables) >= 4:
-        t3 = doc.tables[3]
-        for ri, r in enumerate(t3.rows):
+    if idx_tabla_clausulas is not None and len(doc.tables) > idx_tabla_clausulas:
+        t_cla = doc.tables[idx_tabla_clausulas]
+        for ri, r in enumerate(t_cla.rows):
             if ri >= 1:
                 r.height = Pt(36)
                 r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
@@ -823,7 +867,7 @@ def _ajustar_acta_si_supera_una_pagina(doc):
     if est_h <= safe_lim:
         return
 
-    # PASO 3 (Solo si hay ~9-13 artículos): Dejar 1 espacio antes de firma, márgenes 0.58" y tabla 10pt
+    # PASO 3 (Solo listas de ~9-13 artículos): Dejar 1 espacio antes de firma, márgenes 0.58" y tabla 10pt
     while len(vacios_firma) > 1 and est_h > safe_lim:
         el_rm = vacios_firma.pop()
         el_rm.getparent().remove(el_rm)
@@ -835,8 +879,8 @@ def _ajustar_acta_si_supera_una_pagina(doc):
             sec.bottom_margin = Inches(0.55)
             sec.left_margin = Inches(0.85)
             sec.right_margin = Inches(0.85)
-        if len(doc.tables) >= 3:
-            for r in doc.tables[2].rows:
+        if idx_tabla_articulos is not None and len(doc.tables) > idx_tabla_articulos:
+            for r in doc.tables[idx_tabla_articulos].rows:
                 r.height = Pt(14)
                 r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
                 for cell in r.cells:
@@ -845,8 +889,8 @@ def _ajustar_acta_si_supera_una_pagina(doc):
                         p.paragraph_format.space_after = Pt(0)
                         for run in p.runs:
                             run.font.size = Pt(10.0)
-        if len(doc.tables) >= 4:
-            for ri, r in enumerate(doc.tables[3].rows):
+        if idx_tabla_clausulas is not None and len(doc.tables) > idx_tabla_clausulas:
+            for ri, r in enumerate(doc.tables[idx_tabla_clausulas].rows):
                 if ri >= 1:
                     r.height = Pt(28)
                 for cell in r.cells:
@@ -865,7 +909,7 @@ def _ajustar_acta_si_supera_una_pagina(doc):
     if est_h <= safe_lim:
         return
 
-    # PASO 4 (Solo listas muy largas de 14+ artículos): Compactación final garantizada a 1 hoja
+    # PASO 4 (Listas extensas 14+ artículos): Compactación final garantizada a 1 hoja
     for sec in doc.sections:
         sec.top_margin = Inches(0.42)
         sec.bottom_margin = Inches(0.40)
@@ -882,19 +926,19 @@ def _ajustar_acta_si_supera_una_pagina(doc):
             for run in p.runs:
                 run.font.size = Pt(5.0)
         else:
-            p.paragraph_format.space_before = Pt(8 if txt == "TRABAJADOR" else (16 if "____" in txt else 1))
+            p.paragraph_format.space_before = Pt(8 if txt in ("TRABAJADOR", "FIRMA TRABAJADOR:") else (16 if "____" in txt else 1))
             p.paragraph_format.space_after = Pt(2)
             for run in p.runs:
                 run.font.size = Pt(9.0)
-    if len(doc.tables) >= 3:
-        for r in doc.tables[2].rows:
+    if idx_tabla_articulos is not None and len(doc.tables) > idx_tabla_articulos:
+        for r in doc.tables[idx_tabla_articulos].rows:
             r.height = Pt(12.5)
             for cell in r.cells:
                 for p in cell.paragraphs:
                     for run in p.runs:
                         run.font.size = Pt(8.5)
-    if len(doc.tables) >= 4:
-        for ri, r in enumerate(doc.tables[3].rows):
+    if idx_tabla_clausulas is not None and len(doc.tables) > idx_tabla_clausulas:
+        for ri, r in enumerate(doc.tables[idx_tabla_clausulas].rows):
             if ri >= 1:
                 r.height = Pt(22)
             for cell in r.cells:
@@ -902,20 +946,64 @@ def _ajustar_acta_si_supera_una_pagina(doc):
                     for run in p.runs:
                         run.font.size = Pt(8.5)
 
+def _reemplazar_en_parrafo_preservando(p, reemplazos, ref_override=None):
+    for r in p.runs:
+        rtxt = r.text
+        mod = False
+        for k, v in reemplazos.items():
+            if k in rtxt:
+                rtxt = rtxt.replace(k, str(v))
+                mod = True
+        if mod:
+            r.text = rtxt
+
+    txt = p.text
+    cambio = False
+    for k, v in reemplazos.items():
+        if k in txt:
+            txt = txt.replace(k, str(v))
+            cambio = True
+    if ref_override and "REF. ENTREGA DOTACIÓN" in txt and ref_override not in txt:
+        txt = ref_override
+        cambio = True
+
+    if cambio:
+        if p.runs:
+            ref_run = next((r for r in p.runs if r.font.name), p.runs[0])
+            f_name = ref_run.font.name or "Century Gothic"
+            f_bold = ref_run.bold
+            f_size = ref_run.font.size
+            p.runs[0].text = txt
+            p.runs[0].font.name = f_name
+            if f_bold is not None:
+                p.runs[0].bold = f_bold
+            if f_size is not None:
+                p.runs[0].font.size = f_size
+            for r in p.runs[1:]:
+                r.text = ""
+        else:
+            r = p.add_run(txt)
+            r.font.name = "Century Gothic"
+
 def generar_carta_dotacion_docx(datos_acta, items_entregados):
     """
-    Genera el documento Word oficial a partir de 05_CARTA_ENTREGA_DOTACION.docx:
-    - Mantiene intacto el logo corporativo, tipografía Century Gothic, márgenes y espaciado natural.
-    - Actualiza dinámicamente Periodo, Área, Responsable, Fechas, Nombre, Cédula y Consecutivo.
-    - Construye filas dinámicas en la Tabla 2 con las prendas reales descontadas del inventario.
-    - Detecta automáticamente si el acta superaría 1 página y, solo en ese caso, la ajusta
-      progresivamente para que quepa holgadamente en 1 sola hoja Carta.
+    Genera el Acta de Entrega de Dotación (.docx) usando:
+    - 05_CARTA_ENTREGA_DOTACION.docx (Obra o Labor / Estándar)
+    - 06_CARTA_ENTREGA_DOTACION_SERVICIOS.docx (Prestación de Servicios)
+    Mantiene intacto el logo y el formato amplio original; solo compacta si detecta desborde a 2 hojas.
     """
-    ruta_pl = obtener_ruta_plantilla_acta()
+    es_servicios = bool(datos_acta.get("es_servicios", False))
+    ruta_pl = obtener_ruta_plantilla_acta(es_servicios=es_servicios)
     if not ruta_pl:
-        raise FileNotFoundError("No se encontró la plantilla 05_CARTA_ENTREGA_DOTACION.docx en el repositorio.")
+        raise FileNotFoundError("No se encontró la plantilla de Acta de Entrega de Dotación (.docx) en el repositorio.")
 
     doc = docx.Document(ruta_pl)
+
+    # Detectar si la plantilla cargada es la de Servicios (3 tablas: Header, Artículos, Cláusulas)
+    # o la Estándar (4 tablas: Header, Fechas, Artículos, Cláusulas)
+    es_layout_servicios = (len(doc.tables) == 3)
+    idx_t_art = 1 if es_layout_servicios else 2
+    idx_t_cla = 2 if es_layout_servicios else 3
 
     id_acta = str(datos_acta.get("id_acta", "")).strip()
     nombre = str(datos_acta.get("nombre_colab", "")).strip().upper()
@@ -923,15 +1011,28 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
     area = str(datos_acta.get("area", "OPERATIVA")).strip().upper()
     responsable = str(datos_acta.get("responsable", "CAMILO BERRIO")).strip().upper()
     periodo = str(datos_acta.get("periodo_dotacion", "III PERIODO DOTACIÓN 2026")).strip().upper()
-    f_ing_larga = fecha_larga_es(datos_acta.get("fecha_ingreso", date.today()))
-    f_ent_larga = fecha_larga_es(datos_acta.get("fecha_entrega", date.today()))
+    if es_servicios and "PERIODO" in periodo:
+        periodo_srv = f"DOTACIÓN {date.today().year}"
+    else:
+        periodo_srv = periodo
+
+    f_ing_obj = datos_acta.get("fecha_ingreso", date.today())
+    f_ent_obj = datos_acta.get("fecha_entrega", date.today())
+    f_ing_larga = fecha_larga_es(f_ing_obj)
+    f_ent_larga = fecha_larga_es(f_ent_obj)
+    dt_ent = pd.to_datetime(f_ent_obj, errors="coerce")
+    f_ent_corta = dt_ent.strftime("%d/%m/%Y") if not pd.isna(dt_ent) else date.today().strftime("%d/%m/%Y")
 
     # 1. Encabezado corporativo (Tabla 0)
     if len(doc.tables) >= 1:
         t0 = doc.tables[0]
         try:
             if len(t0.rows) >= 2 and len(t0.columns) >= 4:
-                _set_cell_text_preserve_font(t0.rows[1].cells[1], periodo, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
+                _set_cell_text_preserve_font(
+                    t0.rows[1].cells[1],
+                    periodo_srv if es_layout_servicios else periodo,
+                    bold=True, align=WD_ALIGN_PARAGRAPH.CENTER
+                )
                 c_area = t0.rows[1].cells[2]
                 if len(c_area.paragraphs) >= 2:
                     p_val = c_area.paragraphs[1]
@@ -953,75 +1054,42 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
         except Exception:
             pass
 
-    # 2. Tabla de Fechas (Tabla 1) y reemplazos globales de marcadores preservando saltos de línea originales
+    # 2. Reemplazos de variables en cuerpo y tablas no-artículos
     reemplazos = {
+        "{{ID_ACTA}}": id_acta,
         "{{NOMBRE}}": nombre,
         "{{CEDULA}}": cedula,
+        "{{AREA}}": area,
+        "{{RESPONSABLE}}": responsable,
+        "{{PERIODO}}": periodo_srv if es_layout_servicios else periodo,
         "{{FECHA_INGRESO_LARGA}}": f_ing_larga,
-        "{{FECHA_ENTREGA_LARGA}}": f_ent_larga
+        "{{FECHA_ENTREGA_LARGA}}": f_ent_larga,
+        "{{FECHA_ENTREGA_CORTA}}": f_ent_corta
     }
-
-    def proc_p(p):
-        # Primero intentar reemplazo directo dentro de cada run (preserva intacto el \n inicial y el formato)
-        reemplazado_en_run = False
-        for r in p.runs:
-            rtxt = r.text
-            mod = False
-            for k, v in reemplazos.items():
-                if k in rtxt:
-                    rtxt = rtxt.replace(k, v)
-                    mod = True
-            if mod:
-                r.text = rtxt
-                reemplazado_en_run = True
-
-        txt = p.text
-        cambio_fallback = False
-        for k, v in reemplazos.items():
-            if k in txt:
-                txt = txt.replace(k, v)
-                cambio_fallback = True
-        if id_acta and "REF. ENTREGA DOTACIÓN" in txt and id_acta not in txt:
-            txt = f"REF. ENTREGA DOTACIÓN — ACTA N.° {id_acta}"
-            cambio_fallback = True
-
-        if cambio_fallback:
-            if p.runs:
-                ref_run = next((r for r in p.runs if r.font.name), p.runs[0])
-                f_name = ref_run.font.name or "Century Gothic"
-                f_bold = ref_run.bold
-                p.runs[0].text = txt
-                p.runs[0].font.name = f_name
-                if f_bold is not None:
-                    p.runs[0].bold = f_bold
-                for r in p.runs[1:]:
-                    r.text = ""
-            else:
-                r = p.add_run(txt)
-                r.font.name = "Century Gothic"
+    ref_txt = f"REF. ENTREGA DOTACIÓN ({'SERVICIOS' if es_servicios else 'DOTACIÓN'}) — ACTA N.° {id_acta}" if es_servicios else f"REF. ENTREGA DOTACIÓN — ACTA N.° {id_acta}"
 
     for p in doc.paragraphs:
-        proc_p(p)
+        _reemplazar_en_parrafo_preservando(p, reemplazos, ref_override=ref_txt if id_acta else None)
     for ti, t in enumerate(doc.tables):
-        if ti == 2:
+        if ti == idx_t_art:
             continue
         for row in t.rows:
             for cell in row.cells:
                 for p in cell.paragraphs:
-                    proc_p(p)
+                    _reemplazar_en_parrafo_preservando(p, reemplazos)
 
-    # 3. Tabla de Artículos Dinámica (Tabla 2)
-    if len(doc.tables) >= 3:
-        t2 = doc.tables[2]
-        if len(t2.rows) >= 2:
-            plantilla_tr = copy.deepcopy(t2.rows[1]._tr)
-            while len(t2.rows) > 1:
-                t2._tbl.remove(t2.rows[-1]._tr)
+    # 3. Tabla de Artículos Dinámica
+    if len(doc.tables) > idx_t_art:
+        t_art = doc.tables[idx_t_art]
+        if len(t_art.rows) >= 2:
+            plantilla_tr = copy.deepcopy(t_art.rows[1]._tr)
+            while len(t_art.rows) > 1:
+                t_art._tbl.remove(t_art.rows[-1]._tr)
 
             for it in items_entregados:
                 nuevo_tr = copy.deepcopy(plantilla_tr)
-                t2._tbl.append(nuevo_tr)
-                row_obj = t2.rows[-1]
+                t_art._tbl.append(nuevo_tr)
+                row_obj = t_art.rows[-1]
 
                 prenda_lbl = str(it.get("prenda", "")).strip().upper()
                 gen_lbl = str(it.get("genero", "")).strip().upper()
@@ -1038,18 +1106,162 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
                 _set_cell_text_preserve_font(row_obj.cells[1], talla_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
                 _set_cell_text_preserve_font(row_obj.cells[2], cant_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
 
-    # 4. Detectar si desborda a 2 hojas y ajustar solo lo mínimo necesario para que quede en 1 hoja
-    _ajustar_acta_si_supera_una_pagina(doc)
+    # 4. Detectar si desborda a 2 hojas y ajustar solo lo mínimo necesario
+    _ajustar_documento_si_supera_una_pagina(doc, idx_tabla_articulos=idx_t_art, widths_articulos=(3.90, 1.05, 1.05), idx_tabla_clausulas=idx_t_cla)
 
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+def generar_carta_devolucion_docx(dev_data):
+    """
+    Genera la Carta Oficial de Devolución de Dotación a partir de 07_CARTA_DEVOLUCION_DOTACION.docx.
+    Marca automáticamente el motivo (Deteriorada / Renuncia / Terminación / Otro), llena la tabla dinámica
+    con los artículos y su condición (BUENO / INTERMEDIO / DETERIORADO) y ajusta solo si excede 1 hoja.
+    """
+    ruta_pl = obtener_ruta_plantilla_devolucion()
+    if not ruta_pl:
+        raise FileNotFoundError("No se encontró la plantilla 07_CARTA_DEVOLUCION_DOTACION.docx en el repositorio.")
+
+    doc = docx.Document(ruta_pl)
+
+    id_dev = str(dev_data.get("id_dev", "")).strip()
+    nombre = str(dev_data.get("nombre_colab", "")).strip().upper()
+    cedula = str(dev_data.get("cedula", "")).strip()
+    cargo = str(dev_data.get("cargo", "MENSAJERO")).strip().lower()
+    area = str(dev_data.get("area", "OPERATIVA")).strip().upper()
+    responsable = str(dev_data.get("responsable", "CAMILO BERRIO")).strip().upper()
+    fecha_dev = fecha_larga_es(dev_data.get("fecha_dev", date.today()))
+    motivo = str(dev_data.get("motivo_dev", "")).strip()
+    mot_low = _normalizar_sin_tildes(motivo).lower()
+
+    es_det = any(x in mot_low for x in ["mal estado", "averia", "deterior", "dano"])
+    es_ren = any(x in mot_low for x in ["renuncia", "retiro voluntario"])
+    es_ter = any(x in mot_low for x in ["terminacion", "despido"])
+    es_otro = not (es_det or es_ren or es_ter)
+
+    reemplazos = {
+        "{{ID_DEV}}": id_dev,
+        "{{AREA}}": area,
+        "{{RESPONSABLE}}": responsable,
+        "{{FECHA_DEVOLUCION}}": fecha_dev,
+        "{{NOMBRE}}": nombre,
+        "{{CEDULA}}": cedula,
+        "{{CARGO}}": cargo,
+        "{{CHK_DETERIORADA}}": "[ X ]" if es_det else "[   ]",
+        "{{CHK_RENUNCIA}}": "[ X ]" if es_ren else "[   ]",
+        "{{CHK_TERMINACION}}": "[ X ]" if es_ter else "[   ]",
+        "{{CHK_OTRO}}": f"[ X ] ({motivo})" if es_otro else "[   ]"
+    }
+
+    for p in doc.paragraphs:
+        _reemplazar_en_parrafo_preservando(p, reemplazos)
+    for ti, t in enumerate(doc.tables):
+        if ti == 3:
+            continue
+        for row in t.rows:
+            for cell in row.cells:
+                for p in cell.paragraphs:
+                    _reemplazar_en_parrafo_preservando(p, reemplazos)
+
+    # Tabla 3: Artículos devueltos dinámicos
+    items_dev = dev_data.get("items_devueltos", [])
+    if len(doc.tables) >= 4:
+        t3 = doc.tables[3]
+        if len(t3.rows) >= 2:
+            plantilla_tr = copy.deepcopy(t3.rows[1]._tr)
+            while len(t3.rows) > 1:
+                t3._tbl.remove(t3.rows[-1]._tr)
+
+            if items_dev:
+                for it in items_dev:
+                    nuevo_tr = copy.deepcopy(plantilla_tr)
+                    t3._tbl.append(nuevo_tr)
+                    row_obj = t3.rows[-1]
+
+                    prenda_lbl = str(it.get("prenda", "")).strip().upper()
+                    gen_lbl = str(it.get("genero", "")).strip().upper()
+                    if gen_lbl in ("HOMBRE", "MUJER") and gen_lbl not in prenda_lbl:
+                        prenda_lbl = f"{prenda_lbl} ({gen_lbl})"
+                    talla_lbl = str(it.get("talla", "UNICA")).strip().upper()
+                    cant_lbl = str(int(it.get("cantidad", 1)))
+                    cond_lbl = str(it.get("estado_fisico", "INTERMEDIO")).strip().upper()
+
+                    _set_cell_text_preserve_font(row_obj.cells[0], prenda_lbl, align=WD_ALIGN_PARAGRAPH.LEFT)
+                    _set_cell_text_preserve_font(row_obj.cells[1], talla_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
+                    _set_cell_text_preserve_font(row_obj.cells[2], cant_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
+                    _set_cell_text_preserve_font(row_obj.cells[3], cond_lbl, align=WD_ALIGN_PARAGRAPH.CENTER, font_size_pt=10)
+            else:
+                nuevo_tr = copy.deepcopy(plantilla_tr)
+                t3._tbl.append(nuevo_tr)
+                row_obj = t3.rows[-1]
+                _set_cell_text_preserve_font(row_obj.cells[0], "SIN PRENDAS DEVUELTAS (VER DESCUENTO)", align=WD_ALIGN_PARAGRAPH.LEFT)
+                _set_cell_text_preserve_font(row_obj.cells[1], "-", align=WD_ALIGN_PARAGRAPH.CENTER)
+                _set_cell_text_preserve_font(row_obj.cells[2], "0", align=WD_ALIGN_PARAGRAPH.CENTER)
+                _set_cell_text_preserve_font(row_obj.cells[3], "NO DEVUELTO", align=WD_ALIGN_PARAGRAPH.CENTER, font_size_pt=10)
+
+    _ajustar_documento_si_supera_una_pagina(doc, idx_tabla_articulos=3, widths_articulos=(2.95, 0.85, 0.90, 1.30), idx_tabla_clausulas=None)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+def generar_rotulo_despacho_docx(datos_rotulo):
+    """
+    Genera el Rótulo de Despacho Intermunicipal (hablador para caja/paquete) a partir de
+    08_ROTULO_DESPACHO_INTERMUNICIPAL.docx para envíos a ciudades distintas a Cali, Jamundí, Yumbo y Palmira.
+    """
+    ruta_pl = obtener_ruta_plantilla_rotulo()
+    if not ruta_pl:
+        raise FileNotFoundError("No se encontró la plantilla 08_ROTULO_DESPACHO_INTERMUNICIPAL.docx en el repositorio.")
+
+    doc = docx.Document(ruta_pl)
+
+    ciudad_dest = str(datos_rotulo.get("ciudad_destino", "")).strip().upper()
+    nombre = str(datos_rotulo.get("nombre_colab", "")).strip().upper()
+    cedula = str(datos_rotulo.get("cedula", "")).strip()
+    celular = str(datos_rotulo.get("celular", "")).strip() or "N/R"
+    ref_envio = str(datos_rotulo.get("referencia", "")).strip().upper() or "DOTACIÓN SERGEM"
+
+    reemplazos = {
+        "{{CIUDAD_DESTINO}}": ciudad_dest,
+        "{{NOMBRE}}": nombre,
+        "{{CEDULA}}": cedula,
+        "{{CELULAR}}": celular,
+        "{{REFERENCIA_ENVIO}}": ref_envio
+    }
+
+    for p in doc.paragraphs:
+        for r in p.runs:
+            rtxt = r.text
+            mod = False
+            for k, v in reemplazos.items():
+                if k in rtxt:
+                    rtxt = rtxt.replace(k, v)
+                    mod = True
+            if mod:
+                r.text = rtxt
+        # Fallback si alguna variable quedó partida entre runs
+        txt = p.text
+        if any(k in txt for k in reemplazos):
+            for k, v in reemplazos.items():
+                txt = txt.replace(k, v)
+            if p.runs:
+                p.runs[0].text = txt
+                for r in p.runs[1:]:
+                    r.text = ""
+            else:
+                p.text = txt
+
+    _quitar_parrafos_vacios_finales(doc)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
 
 def combinar_actas_docx(lista_bytes):
     """
-    Combina múltiples actas .docx basadas en la misma plantilla en un solo Word (1 página por colaborador).
-    Conserva los márgenes amplios naturales del lote (usa el menor margen requerido entre las actas incluidas
-    solo si alguna acta extensa necesitó reducir margen para mantenerse en 1 página).
+    Combina múltiples documentos .docx basados en la misma plantilla en un solo Word (1 página por documento).
+    Conserva los márgenes naturales del lote sin aplastar innecesariamente.
     """
     if not lista_bytes:
         return b""
@@ -1061,7 +1273,6 @@ def combinar_actas_docx(lista_bytes):
     base_body = base_doc.element.body
     sectPr = base_body.find(qn("w:sectPr"))
 
-    # Respetar los márgenes originales/naturales del lote sin aplastar a 0.40" innecesariamente
     min_top = min(d.sections[0].top_margin for d in docs)
     min_bot = min(d.sections[0].bottom_margin for d in docs)
     min_left = min(d.sections[0].left_margin for d in docs)
@@ -1083,7 +1294,6 @@ def combinar_actas_docx(lista_bytes):
                 pass
 
     for next_doc in docs[1:]:
-        # Salto de página limpio de altura mínima (1pt) para no desplazar hacia abajo el encabezado siguiente
         p_brk = OxmlElement("w:p")
         pPr = OxmlElement("w:pPr")
         sp = OxmlElement("w:spacing")
@@ -1127,11 +1337,11 @@ def combinar_actas_docx(lista_bytes):
     base_doc.save(buf)
     return buf.getvalue()
 
-def empaquetar_actas_zip(lista_actas):
-    """Empaqueta una lista de actas ({filename, bytes}) en un archivo .ZIP descargable."""
+def empaquetar_actas_zip(lista_archivos):
+    """Empaqueta una lista de archivos ({filename, bytes}) en un archivo .ZIP descargable."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for ac in lista_actas:
+        for ac in lista_archivos:
             zf.writestr(ac["filename"], ac["bytes"])
     return buf.getvalue()
 
@@ -1644,6 +1854,7 @@ defaults_ss = {
     "carrito_dev_ok": [],
     "carrito_dev_falt": [],
     "ultimo_paz_salvo_pdf": None,
+    "ultima_dev_docx": None,
     "prefill_colab": {},
     "ent_form_nonce": 0,
     "com_form_nonce": 0,
@@ -1903,7 +2114,7 @@ def render_tab_tablero():
             st.success("🎉 ¡Sin déficit crítico! Todos los SKUs están por encima de su punto de reorden.")
 
 # ==============================================================================
-# PESTAÑA 2: ENTREGAS DE DOTACIÓN Y GENERACIÓN DE ACTA (.DOCX)
+# PESTAÑA 2: ENTREGAS DE DOTACIÓN Y GENERACIÓN DE ACTA (.DOCX) + RÓTULO DESPACHO
 # ==============================================================================
 def _icono_prenda(prenda_str, categoria_str):
     p = str(prenda_str).upper()
@@ -1950,10 +2161,11 @@ def _limpiar_formulario_entrega():
     """Limpia por completo los campos y checkboxes del formulario de entrega para el siguiente colaborador."""
     old_nonce = st.session_state.get("ent_form_nonce", 0)
     prefijos_borrar = (
-        f"ent_nom_{old_nonce}", f"ent_ced_{old_nonce}", f"ent_car_{old_nonce}",
-        f"ent_area_{old_nonce}", f"ent_ciu_{old_nonce}", f"ent_cenco_{old_nonce}",
-        f"ent_mot_{old_nonce}", f"ent_per_{old_nonce}", f"ent_fing_{old_nonce}",
-        f"ent_fent_{old_nonce}", f"ent_resp_{old_nonce}", f"ent_obs_{old_nonce}",
+        f"ent_nom_{old_nonce}", f"ent_ced_{old_nonce}", f"ent_cel_{old_nonce}",
+        f"ent_car_{old_nonce}", f"ent_area_{old_nonce}", f"ent_ciu_{old_nonce}",
+        f"ent_cenco_{old_nonce}", f"ent_mot_{old_nonce}", f"ent_fmt_{old_nonce}",
+        f"ent_per_{old_nonce}", f"ent_fing_{old_nonce}", f"ent_fent_{old_nonce}",
+        f"ent_resp_{old_nonce}", f"ent_obs_{old_nonce}",
         f"chk_{old_nonce}_", f"qty_{old_nonce}_", f"cnd_{old_nonce}_"
     )
     for k in list(st.session_state.keys()):
@@ -1963,14 +2175,12 @@ def _limpiar_formulario_entrega():
     st.session_state.ent_form_nonce = old_nonce + 1
 
 def _cb_marcar_acta_descargada(id_acta_target):
-    """Callback al descargar un acta individual: la marca como descargada y mantiene limpio el formulario si no hay un colaborador nuevo digitado."""
     for ac in st.session_state.get("cola_actas_sesion", []):
         if ac["id_acta"] == id_acta_target:
             ac["descargada"] = True
     cur_nonce = st.session_state.get("ent_form_nonce", 0)
     nom_actual = str(st.session_state.get(f"ent_nom_{cur_nonce}", "")).strip()
     ced_actual = str(st.session_state.get(f"ent_ced_{cur_nonce}", "")).strip()
-    # Si el formulario coincidía con el acta recién descargada, limpiarlo también
     for ac in st.session_state.get("cola_actas_sesion", []):
         if ac["id_acta"] == id_acta_target and (nom_actual.upper() == ac["nombre"] or ced_actual == ac["cedula"]):
             _limpiar_formulario_entrega()
@@ -1981,16 +2191,15 @@ def _cb_marcar_lote_descargado():
         ac["descargada"] = True
 
 def render_tab_entregas():
-    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta (05_CARTA_ENTREGA_DOTACION.docx)")
+    st.subheader("📦 Entrega de Dotación, Actas Oficiales y Rótulo de Despacho Intermunicipal")
     st.caption(
         "Al generar el acta, el inventario se descuenta inmediatamente y el formulario se limpia para atender al siguiente colaborador. "
-        "Puedes descargar cada acta al instante o adelantar varias actas seguidas e imprimirlas todas juntas desde la bandeja de impresión."
+        "Si el destino es fuera de Cali, Jamundí, Yumbo o Palmira, también genera automáticamente el Rótulo de Despacho Intermunicipal (.DOCX)."
     )
 
     nonce = st.session_state.get("ent_form_nonce", 0)
     bloquear_neg = (PARAMS.get("BLOQUEAR_STOCK_NEGATIVO", "SI").upper() == "SI")
 
-    # Confirmación visible tras la última entrega registrada
     if st.session_state.get("ultimo_aviso_entrega"):
         st.success(st.session_state.ultimo_aviso_entrega)
         st.session_state.ultimo_aviso_entrega = None
@@ -2007,7 +2216,7 @@ def render_tab_entregas():
                 idx_sel = cb1.selectbox(
                     "Seleccione candidato aprobado/contratado:",
                     options=list(range(len(df_bridge))),
-                    format_func=lambda i: f"{df_bridge.loc[i, 'NOMBRE_CANDIDATO']} | CC: {df_bridge.loc[i, 'CEDULA']} | {df_bridge.loc[i, 'CIUDAD']} — {df_bridge.loc[i, 'CLIENTE']}",
+                    format_func=lambda i: f"{df_bridge.loc[i, 'NOMBRE_CANDIDATO']} | CC: {df_bridge.loc[i, 'CEDULA']} | {df_bridge.loc[i, 'CIUDAD']} — {df_bridge.loc[i, 'CLIENTE']} ({df_bridge.loc[i, 'CONTRATO']})",
                     key="sel_bridge_cand"
                 )
                 cb2.write("")
@@ -2019,30 +2228,35 @@ def render_tab_entregas():
                     t_cam = str(r_b.get("TALLA_CAMISA", "")).strip().upper()
                     t_pan = str(r_b.get("TALLA_PANTALON", "")).strip().upper()
                     t_bot = str(r_b.get("TALLA_BOTAS", "")).strip().upper()
+                    cont_str = _normalizar_sin_tildes(r_b.get("CONTRATO", ""))
+                    es_srv_imp = ("SERVICIO" in cont_str or "PRESTACION" in cont_str)
                     st.session_state.prefill_colab = {
                         "nombre": str(r_b.get("NOMBRE_CANDIDATO", "")).strip().upper(),
                         "cedula": str(r_b.get("CEDULA", "")).strip(),
+                        "celular": str(r_b.get("TELEFONO", "")).strip(),
                         "cargo": str(r_b.get("CARGO", "")).strip(),
                         "ciudad": str(r_b.get("CIUDAD", "")).strip(),
                         "cliente": str(r_b.get("CLIENTE", "")).strip(),
+                        "es_servicios": es_srv_imp,
                         "fecha_ingreso": str(r_b.get("FECHA_INGRESO", _hoy_str_py())).strip()[:10],
                         "t_cam": t_cam, "t_pan": t_pan, "t_bot": t_bot
                     }
-                    # Pre-marcar las casillas (checkboxes) si tienen existencias
-                    for sku_try, qty_try in [(f"CAM-H-{t_cam}", 2), (f"PAN-H-{t_pan}", 2), (f"BOT-H-{t_bot}", 1)]:
-                        m_s = df_sku[df_sku["SKU"] == sku_try]
-                        if not m_s.empty:
-                            r0 = m_s.iloc[0]
-                            sn, sr = int(r0["STOCK_NUEVO"]), int(r0["STOCK_RECUPERADO"])
-                            if sn > 0:
-                                st.session_state[f"chk_{new_nonce}_{sku_try}"] = True
-                                st.session_state[f"qty_{new_nonce}_{sku_try}"] = min(qty_try, sn)
-                                st.session_state[f"cnd_{new_nonce}_{sku_try}"] = "NUEVO"
-                            elif sr > 0:
-                                st.session_state[f"chk_{new_nonce}_{sku_try}"] = True
-                                st.session_state[f"qty_{new_nonce}_{sku_try}"] = min(qty_try, sr)
-                                st.session_state[f"cnd_{new_nonce}_{sku_try}"] = "RECUPERADO"
-                    st.toast("✅ Datos y tallas del colaborador precargados.", icon="🔗")
+                    # Solo pre-marcar kit completo si NO es por servicios (en servicios GH indica qué entregar)
+                    if not es_srv_imp:
+                        for sku_try, qty_try in [(f"CAM-H-{t_cam}", 2), (f"PAN-H-{t_pan}", 2), (f"BOT-H-{t_bot}", 1)]:
+                            m_s = df_sku[df_sku["SKU"] == sku_try]
+                            if not m_s.empty:
+                                r0 = m_s.iloc[0]
+                                sn, sr = int(r0["STOCK_NUEVO"]), int(r0["STOCK_RECUPERADO"])
+                                if sn > 0:
+                                    st.session_state[f"chk_{new_nonce}_{sku_try}"] = True
+                                    st.session_state[f"qty_{new_nonce}_{sku_try}"] = min(qty_try, sn)
+                                    st.session_state[f"cnd_{new_nonce}_{sku_try}"] = "NUEVO"
+                                elif sr > 0:
+                                    st.session_state[f"chk_{new_nonce}_{sku_try}"] = True
+                                    st.session_state[f"qty_{new_nonce}_{sku_try}"] = min(qty_try, sr)
+                                    st.session_state[f"cnd_{new_nonce}_{sku_try}"] = "RECUPERADO"
+                    st.toast("✅ Datos del colaborador precargados desde Contratación.", icon="🔗")
                     st.rerun()
 
     pf = st.session_state.prefill_colab
@@ -2050,28 +2264,62 @@ def render_tab_entregas():
     col_izq, col_der = st.columns([1.15, 1.45], gap="large")
 
     with col_izq:
-        st.markdown("#### 1️⃣ Datos del Colaborador y Encabezado del Acta")
+        st.markdown("#### 1️⃣ Datos del Colaborador y Tipo de Formato")
+
+        opciones_fmt = [
+            "Obra o Labor / Estándar (05_CARTA_ENTREGA_DOTACION)",
+            "Prestación de Servicios (06_CARTA_ENTREGA_DOTACION_SERVICIOS)"
+        ]
+        idx_fmt_def = 1 if pf.get("es_servicios") else 0
+        fmt_sel = st.radio(
+            "Formato de Acta a generar:",
+            options=opciones_fmt,
+            index=idx_fmt_def,
+            key=f"ent_fmt_{nonce}"
+        )
+        es_servicios = ("Prestación de Servicios" in fmt_sel)
+
+        if es_servicios:
+            st.info("📋 **Contrato por Servicios:** selecciona en los desplegables de la derecha únicamente las prendas que Gestión Humana te indicó suministrar.")
+
         e1, e2 = st.columns(2)
         nom_col = e1.text_input("Nombre Completo del Colaborador *", value=pf.get("nombre", ""), key=f"ent_nom_{nonce}").strip().upper()
         ced_col = e2.text_input("Cédula (C.C.) *", value=pf.get("cedula", ""), key=f"ent_ced_{nonce}").strip()
 
-        e3, e4 = st.columns(2)
-        cargo_col = e3.text_input("Cargo", value=pf.get("cargo", "MENSAJERO"), key=f"ent_car_{nonce}").strip().upper()
-        area_col = e4.selectbox("Área (aparece en el Acta)", AREAS_EMPRESA, key=f"ent_area_{nonce}")
+        e3, e4, e5 = st.columns([1.1, 1.1, 1.0])
+        cel_col = e3.text_input("Celular / Teléfono", value=pf.get("celular", ""), placeholder="Requerido para despacho", key=f"ent_cel_{nonce}").strip()
+        cargo_col = e4.text_input("Cargo", value=pf.get("cargo", "MENSAJERO"), key=f"ent_car_{nonce}").strip().upper()
+        area_col = e5.selectbox("Área (Acta)", AREAS_EMPRESA, key=f"ent_area_{nonce}")
 
-        e5, e6 = st.columns(2)
-        ciudad_col = e5.text_input("Ciudad / Sede", value=pf.get("ciudad", "CALI"), key=f"ent_ciu_{nonce}").strip().upper()
-        cenco_col = e6.text_input("Cliente / Centro de Costo (CENCO)", value=pf.get("cliente", "OPERACIÓN GENERAL"), key=f"ent_cenco_{nonce}").strip().upper()
+        e6, e7 = st.columns(2)
+        ciudad_col = e6.text_input("Ciudad / Sede *", value=pf.get("ciudad", "CALI"), key=f"ent_ciu_{nonce}").strip().upper()
+        cenco_col = e7.text_input("Cliente / Centro de Costo (CENCO)", value=pf.get("cliente", "OPERACIÓN GENERAL"), key=f"ent_cenco_{nonce}").strip().upper()
 
-        e7, e8 = st.columns(2)
-        motivo_ent = e7.selectbox("Motivo de Entrega", MOTIVOS_ENTREGA, key=f"ent_mot_{nonce}")
-        periodo_ent = e8.text_input("Periodo de Dotación (Encabezado Acta)", value=PARAMS.get("PERIODO_DOTACION_ACTUAL", "III PERIODO DOTACIÓN 2026"), key=f"ent_per_{nonce}").strip().upper()
+        # Indicador automático de despacho intermunicipal vs presencial Cali
+        es_intermunicipal = requiere_despacho_intermunicipal(ciudad_col)
+        if ciudad_col:
+            if es_intermunicipal:
+                st.warning(
+                    f"🚚 **Despacho Intermunicipal (`TERMINAL CALI – TERMINAL {ciudad_col}`):** "
+                    "Al generar el acta también se generará automáticamente el **Rótulo de Despacho Intermunicipal (.DOCX)**."
+                    + (" *(Recuerda digitar el Celular del destinatario)*" if not cel_col else "")
+                )
+            else:
+                st.caption("🏢 **Entrega presencial en Sede Principal Cali** (Cali, Jamundí, Yumbo y Palmira reclaman en sede — no requiere rótulo de despacho).")
 
-        e9, e10, e11 = st.columns(3)
+        e8, e9 = st.columns(2)
+        idx_mot_def = MOTIVOS_ENTREGA.index("Prestación de Servicios") if es_servicios else 0
+        motivo_ent = e8.selectbox("Motivo de Entrega", MOTIVOS_ENTREGA, index=idx_mot_def, key=f"ent_mot_{nonce}")
+        if motivo_ent == "Prestación de Servicios":
+            es_servicios = True
+        periodo_def = f"DOTACIÓN {date.today().year}" if es_servicios else PARAMS.get("PERIODO_DOTACION_ACTUAL", "III PERIODO DOTACIÓN 2026")
+        periodo_ent = e9.text_input("Periodo / Encabezado Acta", value=periodo_def, key=f"ent_per_{nonce}").strip().upper()
+
+        e10, e11, e12 = st.columns(3)
         f_ing_def = pd.to_datetime(pf.get("fecha_ingreso"), errors="coerce")
-        f_ing = e9.date_input("Fecha de Ingreso", value=f_ing_def.date() if not pd.isna(f_ing_def) else date.today(), key=f"ent_fing_{nonce}")
-        f_ent = e10.date_input("Fecha de Entrega", value=date.today(), key=f"ent_fent_{nonce}")
-        resp_ent = e11.text_input("Responsable (Acta)", value=PARAMS.get("RESPONSABLE_DEFAULT", user["nombre"].upper()), key=f"ent_resp_{nonce}").strip().upper()
+        f_ing = e10.date_input("Fecha de Ingreso", value=f_ing_def.date() if not pd.isna(f_ing_def) else date.today(), key=f"ent_fing_{nonce}", disabled=es_servicios)
+        f_ent = e11.date_input("Fecha de Entrega", value=date.today(), key=f"ent_fent_{nonce}")
+        resp_ent = e12.text_input("Responsable (Acta)", value=PARAMS.get("RESPONSABLE_DEFAULT", user["nombre"].upper()), key=f"ent_resp_{nonce}").strip().upper()
 
         obs_ent = st.text_input("Observaciones internas (opcional)", placeholder="Ej: Entrega por ingreso en Éxito La Flora...", key=f"ent_obs_{nonce}")
 
@@ -2153,6 +2401,7 @@ def render_tab_entregas():
                         )
 
                         if marcado:
+                            def_q_base = 1 if es_servicios else _cant_default_prenda(rt["PRENDA"])
                             if stk_n > 0 and stk_r > 0:
                                 sc1, sc2 = st.columns([0.9, 1.1])
                                 cond_i = sc2.selectbox(
@@ -2163,7 +2412,7 @@ def render_tab_entregas():
                                 )
                                 disp_cond = stk_n if cond_i == "NUEVO" else stk_r
                                 max_q = max(1, disp_cond) if bloquear_neg else 50
-                                def_q = min(_cant_default_prenda(rt["PRENDA"]), max_q)
+                                def_q = min(def_q_base, max_q)
                                 qty_i = sc1.number_input(
                                     "Cant.",
                                     min_value=1, max_value=max_q, value=def_q, step=1,
@@ -2174,7 +2423,7 @@ def render_tab_entregas():
                                 cond_i = "RECUPERADO" if (stk_n <= 0 and stk_r > 0) else "NUEVO"
                                 disp_cond = stk_r if cond_i == "RECUPERADO" else stk_n
                                 max_q = max(1, disp_cond) if bloquear_neg else 50
-                                def_q = min(_cant_default_prenda(rt["PRENDA"]), max_q)
+                                def_q = min(def_q_base, max_q)
                                 sc1, sc2 = st.columns([1.0, 1.0])
                                 qty_i = sc1.number_input(
                                     "Cant.",
@@ -2194,7 +2443,6 @@ def render_tab_entregas():
                                 "costo_unit": 0.0 if cond_i == "RECUPERADO" else float(rt["COSTO_PROMEDIO"])
                             })
 
-        # Resumen en vivo y botón de confirmación (actualiza inventario al instante y limpia formulario)
         st.divider()
         st.markdown("**🛒 Resumen de Dotación Seleccionada para el Acta:**")
         if not seleccionados_live:
@@ -2207,14 +2455,23 @@ def render_tab_entregas():
                 st.markdown(
                     f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) — **Talla {it['talla']}** `{it['estado_prenda']}` · {fmt_cop(sub_c)}"
                 )
-            st.markdown(f"**Total prendas:** `{tot_p}` &nbsp;|&nbsp; **Costo imputado a {cenco_col or 'GENERAL'}:** `{fmt_cop(tot_c)}`")
+            etq_docs = "Acta Servicios (.DOCX)" if es_servicios else "Acta Estándar (.DOCX)"
+            if es_intermunicipal:
+                etq_docs += f" + 🏷️ Rótulo Despacho ({ciudad_col})"
+            st.markdown(f"**Total prendas:** `{tot_p}` &nbsp;|&nbsp; **Costo:** `{fmt_cop(tot_c)}` &nbsp;|&nbsp; **Documentos:** `{etq_docs}`")
 
             b1, b2 = st.columns([2.2, 1])
-            if b1.button("✅ Generar Acta y Descontar Inventario", type="primary", use_container_width=True, key="btn_exec_entrega"):
+            btn_lbl = "✅ Generar Acta + Rótulo y Descontar" if es_intermunicipal else "✅ Generar Acta y Descontar Inventario"
+            if b1.button(btn_lbl, type="primary", use_container_width=True, key="btn_exec_entrega"):
                 if not nom_col or not ced_col:
                     st.error("El Nombre y la Cédula del colaborador son obligatorios.")
                 else:
                     try:
+                        obs_final = obs_ent.strip()
+                        if cel_col:
+                            obs_final = f"{obs_final} | Tel: {cel_col}".strip(" |")
+                        motivo_guardar = "Prestación de Servicios" if es_servicios else motivo_ent
+
                         res = enviar_post_inv({
                             "action": "registrar_entrega_acta",
                             "actor": user["nombre"],
@@ -2226,16 +2483,17 @@ def render_tab_entregas():
                             "area": area_col,
                             "ciudad": ciudad_col,
                             "cliente_cenco": cenco_col,
-                            "motivo_entrega": motivo_ent,
+                            "motivo_entrega": motivo_guardar,
                             "periodo_dotacion": periodo_ent,
                             "responsable": resp_ent,
-                            "observaciones": obs_ent.strip(),
+                            "observaciones": obs_final,
                             "items": seleccionados_live
-                        }, "⏳ Descontando inventario en tiempo real y generando acta...")
+                        }, "⏳ Descontando inventario en tiempo real y generando documentos...")
 
                         id_acta_ok = res["id_acta"]
                         docx_bytes = generar_carta_dotacion_docx({
                             "id_acta": id_acta_ok,
+                            "es_servicios": es_servicios,
                             "nombre_colab": nom_col,
                             "cedula": ced_col,
                             "area": area_col,
@@ -2245,27 +2503,46 @@ def render_tab_entregas():
                             "fecha_entrega": f_ent
                         }, seleccionados_live)
 
+                        # Si es ciudad intermunicipal, generar también el Rótulo de Despacho
+                        rotulo_bytes = None
+                        rotulo_fname = None
+                        if es_intermunicipal and obtener_ruta_plantilla_rotulo():
+                            rotulo_bytes = generar_rotulo_despacho_docx({
+                                "ciudad_destino": ciudad_col,
+                                "nombre_colab": nom_col,
+                                "cedula": ced_col,
+                                "celular": cel_col,
+                                "referencia": f"ACTA {id_acta_ok} ({tot_p} PRENDA(S))"
+                            })
+                            ciudad_slug = re.sub(r"[^A-Z0-9]+", "_", _normalizar_sin_tildes(ciudad_col)).strip("_")
+                            rotulo_fname = f"ROTULO_DESPACHO_{ciudad_slug}_{ced_col}_{id_acta_ok}.docx"
+
+                        pref_acta = "CARTA_DOTACION_SERVICIOS" if es_servicios else "CARTA_ENTREGA_DOTACION"
                         resumen_items_txt = ", ".join([f"{it['cantidad']}x {it['prenda']} T.{it['talla']}" for it in seleccionados_live])
                         nueva_acta_obj = {
                             "id_acta": id_acta_ok,
+                            "es_servicios": es_servicios,
+                            "ciudad": ciudad_col,
                             "nombre": nom_col,
                             "cedula": ced_col,
+                            "celular": cel_col,
                             "total_prendas": tot_p,
                             "resumen": resumen_items_txt,
                             "bytes": docx_bytes,
-                            "filename": f"CARTA_ENTREGA_DOTACION_{ced_col}_{id_acta_ok}.docx",
+                            "filename": f"{pref_acta}_{ced_col}_{id_acta_ok}.docx",
+                            "rotulo_bytes": rotulo_bytes,
+                            "rotulo_filename": rotulo_fname,
                             "descargada": False
                         }
                         st.session_state.ultima_acta_docx = nueva_acta_obj
-                        # Agregar al inicio de la bandeja de impresión de esta sesión
                         st.session_state.cola_actas_sesion.insert(0, nueva_acta_obj)
 
-                        # Limpiar formulario de inmediato y recargar saldos reales de Google Sheets
                         _limpiar_formulario_entrega()
                         limpiar_cache()
+                        extra_rot = f" + **Rótulo de Despacho a {ciudad_col}**" if rotulo_bytes else ""
                         st.session_state.ultimo_aviso_entrega = (
-                            f"✅ **Inventario actualizado y Acta {id_acta_ok} generada** para **{nom_col}** (CC {ced_col}). "
-                            "El formulario ya quedó limpio: puedes descargarla abajo o continuar generando el siguiente colaborador."
+                            f"✅ **Inventario actualizado y Acta {id_acta_ok}{extra_rot} generada(s)** para **{nom_col}** (CC {ced_col}). "
+                            "El formulario ya quedó limpio para atender al siguiente colaborador."
                         )
                         st.rerun()
                     except Exception as e:
@@ -2276,66 +2553,91 @@ def render_tab_entregas():
                 st.rerun()
 
     # ==========================================================================
-    # BANDEJA DE ACTAS GENERADAS EN ESTA SESIÓN (DESCARGA INDIVIDUAL O EN LOTE)
+    # BANDEJA DE ACTAS Y RÓTULOS GENERADOS EN ESTA SESIÓN
     # ==========================================================================
     cola_actas = st.session_state.get("cola_actas_sesion", [])
     if cola_actas:
         st.divider()
         pend_imp = sum(1 for a in cola_actas if not a.get("descargada"))
-        st.markdown(f"#### 🖨️ Bandeja de Actas Generadas ({len(cola_actas)} en cola · {pend_imp} pendiente(s) por descargar/imprimir)")
-        st.caption("El stock de estas actas **ya fue descontado**. Puedes seguir generando más actas arriba y al final imprimir todas juntas en un solo clic:")
+        rotulos_en_cola = [a for a in cola_actas if a.get("rotulo_bytes")]
+        st.markdown(
+            f"#### 🖨️ Bandeja de Impresión ({len(cola_actas)} acta(s) · {len(rotulos_en_cola)} rótulo(s) intermunicipal · {pend_imp} pendiente(s))"
+        )
+        st.caption("El stock **ya fue descontado**. Puedes descargar cada documento individualmente o imprimir todo en lote:")
 
-        # Botones de acción en lote (cuando hay 2 o más actas en la bandeja)
-        if len(cola_actas) >= 2:
-            # Orden cronológico para impresión (primero la primera generada)
+        if len(cola_actas) >= 2 or len(rotulos_en_cola) >= 2:
             cola_cron = list(reversed(cola_actas))
-            merged_docx_bytes = combinar_actas_docx([a["bytes"] for a in cola_cron])
-            zip_actas_bytes = empaquetar_actas_zip(cola_cron)
+            # Empaquetar ZIP completo (actas + rótulos)
+            archivos_zip = []
+            for a in cola_cron:
+                archivos_zip.append({"filename": a["filename"], "bytes": a["bytes"]})
+                if a.get("rotulo_bytes"):
+                    archivos_zip.append({"filename": a["rotulo_filename"], "bytes": a["rotulo_bytes"]})
 
-            lb1, lb2, lb3 = st.columns([1.8, 1.4, 0.9])
-            lb1.download_button(
-                label=f"🖨️ Imprimir Todas ({len(cola_actas)}) en 1 Solo Word (.DOCX)",
-                data=merged_docx_bytes,
-                file_name=f"LOTE_ACTAS_DOTACION_{date.today().strftime('%Y%m%d')}_{len(cola_actas)}_personas.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                type="primary",
-                use_container_width=True,
-                on_click=_cb_marcar_lote_descargado,
-                key="dl_lote_merged_docx"
-            )
-            lb2.download_button(
-                label=f"📦 Descargar Todas Separadas (.ZIP)",
-                data=zip_actas_bytes,
-                file_name=f"ACTAS_DOTACION_SEPARADAS_{date.today().strftime('%Y%m%d')}.zip",
+            cols_lote = st.columns([1.6, 1.5, 1.3, 0.8]) if len(rotulos_en_cola) >= 2 else st.columns([1.8, 1.4, 0.9])
+            if len(cola_actas) >= 2:
+                cols_lote[0].download_button(
+                    label=f"🖨️ Imprimir {len(cola_actas)} Actas en 1 Word (.DOCX)",
+                    data=combinar_actas_docx([a["bytes"] for a in cola_cron]),
+                    file_name=f"LOTE_ACTAS_DOTACION_{date.today().strftime('%Y%m%d')}_{len(cola_actas)}_personas.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    type="primary",
+                    use_container_width=True,
+                    on_click=_cb_marcar_lote_descargado,
+                    key="dl_lote_merged_docx"
+                )
+            if len(rotulos_en_cola) >= 2:
+                rot_cron = list(reversed(rotulos_en_cola))
+                cols_lote[1].download_button(
+                    label=f"🏷️ Imprimir {len(rot_cron)} Rótulos en 1 Word",
+                    data=combinar_actas_docx([a["rotulo_bytes"] for a in rot_cron]),
+                    file_name=f"LOTE_ROTULOS_DESPACHO_{date.today().strftime('%Y%m%d')}_{len(rot_cron)}_envios.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                    key="dl_lote_rotulos_docx"
+                )
+                idx_zip, idx_vac = 2, 3
+            else:
+                idx_zip, idx_vac = 1, 2
+
+            cols_lote[idx_zip].download_button(
+                label=f"📦 Descargar Todo (.ZIP)",
+                data=empaquetar_actas_zip(archivos_zip),
+                file_name=f"PAQUETE_DOTACION_{date.today().strftime('%Y%m%d')}.zip",
                 mime="application/zip",
                 use_container_width=True,
                 on_click=_cb_marcar_lote_descargado,
                 key="dl_lote_zip"
             )
-            if lb3.button("🧹 Vaciar Bandeja", use_container_width=True, key="btn_vaciar_cola_lote"):
+            if cols_lote[idx_vac].button("🧹 Vaciar", use_container_width=True, key="btn_vaciar_cola_lote"):
                 st.session_state.cola_actas_sesion = []
                 st.session_state.ultima_acta_docx = None
                 st.rerun()
         else:
-            # Si solo hay 1 acta en bandeja, mostrar botón para cerrar/vaciar si ya la descargó
             s1, s2 = st.columns([3.5, 1])
             if s2.button("🧹 Vaciar Bandeja", use_container_width=True, key="btn_vaciar_cola_1"):
                 st.session_state.cola_actas_sesion = []
                 st.session_state.ultima_acta_docx = None
                 st.rerun()
 
-        # Tarjetas individuales por cada acta en la bandeja
-        for idx_q, ac in enumerate(cola_actas):
-            est_badge = "✅ Descargada" if ac.get("descargada") else "⏳ Pendiente por descargar"
+        for ac in cola_actas:
+            est_badge = "✅ Descargada" if ac.get("descargada") else "⏳ Pendiente"
+            tipo_badge = "Servicios" if ac.get("es_servicios") else "Estándar"
+            dest_badge = f" · 🚚 Despacho {ac.get('ciudad')}" if ac.get("rotulo_bytes") else ""
             with st.container(border=True):
-                q1, q2, q3 = st.columns([2.8, 1.3, 0.45])
+                if ac.get("rotulo_bytes"):
+                    q1, q2, q3, q4 = st.columns([2.3, 1.15, 1.15, 0.4])
+                else:
+                    q1, q2, q4 = st.columns([2.8, 1.3, 0.45])
+                    q3 = None
+
                 q1.markdown(
-                    f"**{ac['id_acta']}** — **{ac['nombre']}** (CC: `{ac['cedula']}`) · `{est_badge}`  \n"
+                    f"**{ac['id_acta']}** (`{tipo_badge}`) — **{ac['nombre']}** (CC: `{ac['cedula']}`) · `{est_badge}`{dest_badge}  \n"
                     f"<span style='font-size:0.84rem; color:#475569;'>{ac['resumen']}</span>",
                     unsafe_allow_html=True
                 )
                 q2.download_button(
-                    label="⬇️ Descargar (.DOCX)",
+                    label="⬇️ Acta (.DOCX)",
                     data=ac["bytes"],
                     file_name=ac["filename"],
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -2345,22 +2647,32 @@ def render_tab_entregas():
                     args=(ac["id_acta"],),
                     key=f"dl_cola_{ac['id_acta']}"
                 )
-                if q3.button("✖️", key=f"rm_cola_{ac['id_acta']}", help="Quitar de la bandeja (permanece en el historial)"):
+                if q3 is not None:
+                    q3.download_button(
+                        label="🏷️ Rótulo (.DOCX)",
+                        data=ac["rotulo_bytes"],
+                        file_name=ac["rotulo_filename"],
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        use_container_width=True,
+                        key=f"dl_rot_{ac['id_acta']}"
+                    )
+                if q4.button("✖️", key=f"rm_cola_{ac['id_acta']}", help="Quitar de la bandeja (permanece en el historial)"):
                     st.session_state.cola_actas_sesion = [x for x in st.session_state.cola_actas_sesion if x["id_acta"] != ac["id_acta"]]
                     st.rerun()
 
     st.divider()
-    st.markdown("#### 🗂️ Historial Permanente de Actas de Entrega y Re-impresión (Individual o en Lote)")
+    st.markdown("#### 🗂️ Historial Permanente de Actas y Re-impresión (Individual, Lote o Rótulos)")
     if df_act.empty:
         st.info("Aún no se han emitido actas desde el sistema.")
     else:
-        busq_a = st.text_input("Buscar por Cédula, Nombre, Fecha o ID de Acta:", placeholder="Ej: 1143928... o ACT-2026... o 2026-12-11", key="busq_actas").strip()
+        busq_a = st.text_input("Buscar por Cédula, Nombre, Ciudad, Fecha o ID de Acta:", placeholder="Ej: 1143928... o ACT-2026... o BOGOTA", key="busq_actas").strip()
         df_av = df_act.iloc[::-1].copy()
         if busq_a:
             df_av = df_av[
                 df_av["ID_ACTA"].astype(str).str.contains(busq_a, case=False, na=False) |
                 df_av["CEDULA"].astype(str).str.contains(busq_a, case=False, na=False) |
                 df_av["NOMBRE_COLAB"].astype(str).str.contains(busq_a, case=False, na=False) |
+                df_av["CIUDAD"].astype(str).str.contains(busq_a, case=False, na=False) |
                 df_av["FECHA_ENTREGA"].astype(str).str.contains(busq_a, case=False, na=False)
             ]
         cols_act_v = [c for c in ["ID_ACTA", "FECHA_ENTREGA", "CEDULA", "NOMBRE_COLAB", "CIUDAD", "CLIENTE_CENCO", "MOTIVO_ENTREGA", "TOTAL_PRENDAS", "COSTO_TOTAL", "RESPONSABLE"] if c in df_av.columns]
@@ -2368,19 +2680,23 @@ def render_tab_entregas():
 
         if not df_av.empty:
             actas_reimp_sel = st.multiselect(
-                "Selecciona 1 o varias actas del historial para re-imprimir o descargar en lote:",
+                "Selecciona 1 o varias actas del historial para re-imprimir (Acta y/o Rótulo Intermunicipal):",
                 options=df_av["ID_ACTA"].tolist(),
-                format_func=lambda x: f"{x} — {df_av.loc[df_av['ID_ACTA']==x, 'NOMBRE_COLAB'].values[0]} (CC: {df_av.loc[df_av['ID_ACTA']==x, 'CEDULA'].values[0]} · {df_av.loc[df_av['ID_ACTA']==x, 'FECHA_ENTREGA'].values[0]})",
+                format_func=lambda x: f"{x} — {df_av.loc[df_av['ID_ACTA']==x, 'NOMBRE_COLAB'].values[0]} (CC: {df_av.loc[df_av['ID_ACTA']==x, 'CEDULA'].values[0]} · {df_av.loc[df_av['ID_ACTA']==x, 'CIUDAD'].values[0]})",
                 key="msel_reimp_actas"
             )
             if actas_reimp_sel:
                 try:
                     generadas_hist = []
+                    rotulos_hist = []
                     for aid in actas_reimp_sel:
                         fila_re = df_av[df_av["ID_ACTA"] == aid].iloc[0]
                         items_re = json.loads(fila_re.get("DETALLE_JSON", "[]") or "[]")
+                        mot_re = _normalizar_sin_tildes(fila_re.get("MOTIVO_ENTREGA", ""))
+                        es_srv_re = ("SERVICIO" in mot_re or "PRESTACION" in mot_re)
                         b_re = generar_carta_dotacion_docx({
                             "id_acta": fila_re.get("ID_ACTA", ""),
+                            "es_servicios": es_srv_re,
                             "nombre_colab": fila_re.get("NOMBRE_COLAB", ""),
                             "cedula": fila_re.get("CEDULA", ""),
                             "area": fila_re.get("AREA", "OPERATIVA"),
@@ -2389,42 +2705,83 @@ def render_tab_entregas():
                             "fecha_ingreso": fila_re.get("FECHA_INGRESO", date.today()),
                             "fecha_entrega": fila_re.get("FECHA_ENTREGA", date.today())
                         }, items_re)
+                        pref_r = "CARTA_DOTACION_SERVICIOS" if es_srv_re else "CARTA_ENTREGA_DOTACION"
                         generadas_hist.append({
-                            "filename": f"CARTA_ENTREGA_DOTACION_{fila_re.get('CEDULA','')}_{aid}.docx",
+                            "filename": f"{pref_r}_{fila_re.get('CEDULA','')}_{aid}.docx",
                             "bytes": b_re
                         })
+                        ciu_re = str(fila_re.get("CIUDAD", "")).strip().upper()
+                        if requiere_despacho_intermunicipal(ciu_re) and obtener_ruta_plantilla_rotulo():
+                            obs_re = str(fila_re.get("OBSERVACIONES", ""))
+                            m_tel = re.search(r"Tel:\s*([0-9+\-\s]{7,15})", obs_re)
+                            tel_re = m_tel.group(1).strip() if m_tel else "N/R"
+                            b_rot = generar_rotulo_despacho_docx({
+                                "ciudad_destino": ciu_re,
+                                "nombre_colab": fila_re.get("NOMBRE_COLAB", ""),
+                                "cedula": fila_re.get("CEDULA", ""),
+                                "celular": tel_re,
+                                "referencia": f"ACTA {aid}"
+                            })
+                            ciu_sl = re.sub(r"[^A-Z0-9]+", "_", _normalizar_sin_tildes(ciu_re)).strip("_")
+                            rotulos_hist.append({"filename": f"ROTULO_DESPACHO_{ciu_sl}_{fila_re.get('CEDULA','')}_{aid}.docx", "bytes": b_rot})
 
                     if len(generadas_hist) == 1:
-                        st.download_button(
-                            f"⬇️ Re-descargar {generadas_hist[0]['filename']}",
-                            data=generadas_hist[0]["bytes"],
-                            file_name=generadas_hist[0]["filename"],
-                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            type="primary",
-                            use_container_width=True,
-                            key="btn_dl_reimp_1"
-                        )
+                        if rotulos_hist:
+                            r_c1, r_c2 = st.columns(2)
+                            r_c1.download_button(
+                                f"⬇️ Re-descargar {generadas_hist[0]['filename']}",
+                                data=generadas_hist[0]["bytes"],
+                                file_name=generadas_hist[0]["filename"],
+                                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                type="primary", use_container_width=True, key="btn_dl_reimp_1"
+                            )
+                            r_c2.download_button(
+                                f"🏷️ Re-descargar Rótulo Despacho (.DOCX)",
+                                data=rotulos_hist[0]["bytes"],
+                                file_name=rotulos_hist[0]["filename"],
+                                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                use_container_width=True, key="btn_dl_reimp_rot_1"
+                            )
+                        else:
+                            st.download_button(
+                                f"⬇️ Re-descargar {generadas_hist[0]['filename']}",
+                                data=generadas_hist[0]["bytes"],
+                                file_name=generadas_hist[0]["filename"],
+                                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                type="primary", use_container_width=True, key="btn_dl_reimp_1"
+                            )
                     else:
-                        h1, h2 = st.columns(2)
-                        h1.download_button(
-                            f"🖨️ Imprimir {len(generadas_hist)} Actas Unidas en 1 Solo Word (.DOCX)",
+                        cols_rh = st.columns(3) if rotulos_hist else st.columns(2)
+                        cols_rh[0].download_button(
+                            f"🖨️ Imprimir {len(generadas_hist)} Actas en 1 Word",
                             data=combinar_actas_docx([g["bytes"] for g in generadas_hist]),
                             file_name=f"REIMPRESION_LOTE_{len(generadas_hist)}_ACTAS_{date.today().strftime('%Y%m%d')}.docx",
                             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                            type="primary",
-                            use_container_width=True,
-                            key="btn_dl_reimp_merged"
+                            type="primary", use_container_width=True, key="btn_dl_reimp_merged"
                         )
-                        h2.download_button(
-                            f"📦 Descargar {len(generadas_hist)} Actas Separadas (.ZIP)",
-                            data=empaquetar_actas_zip(generadas_hist),
-                            file_name=f"REIMPRESION_ACTAS_{date.today().strftime('%Y%m%d')}.zip",
-                            mime="application/zip",
-                            use_container_width=True,
-                            key="btn_dl_reimp_zip"
-                        )
+                        if rotulos_hist:
+                            cols_rh[1].download_button(
+                                f"🏷️ Imprimir {len(rotulos_hist)} Rótulos en 1 Word",
+                                data=combinar_actas_docx([r["bytes"] for r in rotulos_hist]),
+                                file_name=f"REIMPRESION_ROTULOS_{len(rotulos_hist)}_{date.today().strftime('%Y%m%d')}.docx",
+                                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                use_container_width=True, key="btn_dl_reimp_rot_merged"
+                            )
+                            cols_rh[2].download_button(
+                                f"📦 Descargar Todo (.ZIP)",
+                                data=empaquetar_actas_zip(generadas_hist + rotulos_hist),
+                                file_name=f"REIMPRESION_COMPLETA_{date.today().strftime('%Y%m%d')}.zip",
+                                mime="application/zip", use_container_width=True, key="btn_dl_reimp_zip"
+                            )
+                        else:
+                            cols_rh[1].download_button(
+                                f"📦 Descargar {len(generadas_hist)} Actas (.ZIP)",
+                                data=empaquetar_actas_zip(generadas_hist),
+                                file_name=f"REIMPRESION_ACTAS_{date.today().strftime('%Y%m%d')}.zip",
+                                mime="application/zip", use_container_width=True, key="btn_dl_reimp_zip"
+                            )
                 except Exception as e:
-                    st.warning(f"No se pudieron regenerar las actas seleccionadas: {e}")
+                    st.warning(f"No se pudieron regenerar los documentos seleccionados: {e}")
 
 # ==============================================================================
 # PESTAÑA 3: INGRESOS DE MERCANCÍA Y FACTURAS DE PROVEEDORES
@@ -2702,16 +3059,16 @@ def render_tab_compras():
         )
 
 # ==============================================================================
-# PESTAÑA 4: DEVOLUCIONES, CUARENTENA Y PAZ Y SALVO
+# PESTAÑA 4: DEVOLUCIONES, CUARENTENA Y CARTA DE DEVOLUCIÓN (.DOCX / .PDF)
 # ==============================================================================
 def render_tab_devoluciones():
-    st.subheader("↩️ Devoluciones de Colaboradores, Cuarentena y Paz y Salvo")
+    st.subheader("↩️ Devoluciones de Colaboradores, Cuarentena y Carta Oficial de Devolución")
     sub1, sub2 = st.tabs(["↩️ Registrar Devolución / Retiro", "🧼 Gestión de Cuarentena / Lavandería"])
 
     with sub1:
         st.caption(
-            "Recibe dotación por retiro, despido, desistimiento o mal estado usando selección desplegable con checkboxes. "
-            "Separa automáticamente Stock Nuevo, Recuperado, Cuarentena y Bajas, y calcula descuentos a nómina."
+            "Recibe dotación por retiro, despido, desistimiento o mal estado con selección desplegable. "
+            "Genera la Carta Oficial de Devolución (07_CARTA_DEVOLUCION_DOTACION.docx) y el soporte PDF de Paz y Salvo / Descuento a Nómina."
         )
 
         dnonce = st.session_state.get("dev_form_nonce", 0)
@@ -2724,9 +3081,9 @@ def render_tab_devoluciones():
         d1, d2, d3 = st.columns([1.2, 1.6, 1.2])
         ced_dev = d1.text_input("Cédula del Colaborador *", value=dpf.get("cedula", ""), key=f"dev_ced_{dnonce}").strip()
 
-        # Buscar automáticamente entregas previas de esta cédula
         nom_sug = dpf.get("nombre", "")
         ciu_sug = dpf.get("ciudad", "CALI")
+        car_sug = dpf.get("cargo", "MENSAJERO")
         items_previos_colab = []
         if ced_dev and not df_act.empty and "CEDULA" in df_act.columns:
             actas_c = df_act[df_act["CEDULA"].astype(str).str.strip() == ced_dev]
@@ -2735,6 +3092,8 @@ def render_tab_devoluciones():
                     nom_sug = str(actas_c.iloc[-1].get("NOMBRE_COLAB", ""))
                 if ciu_sug == "CALI":
                     ciu_sug = str(actas_c.iloc[-1].get("CIUDAD", "CALI"))
+                if car_sug == "MENSAJERO" and "CARGO" in actas_c.columns:
+                    car_sug = str(actas_c.iloc[-1].get("CARGO", "MENSAJERO")) or "MENSAJERO"
                 with st.expander(f"📋 Historial de Dotación Entregada a C.C. {ced_dev} ({len(actas_c)} acta(s))", expanded=True):
                     for _, ac in actas_c.iterrows():
                         try:
@@ -2753,16 +3112,22 @@ def render_tab_devoluciones():
                                     st.session_state[f"dok_chk_{dnonce}_{sk_p}"] = True
                                     st.session_state[f"dok_qty_{dnonce}_{sk_p}"] = int(it_p.get("cantidad", 1))
                                     st.session_state[f"dok_dst_{dnonce}_{sk_p}"] = "CUARENTENA"
+                                    st.session_state[f"dok_fis_{dnonce}_{sk_p}"] = "INTERMEDIO"
                             st.toast("✅ Prendas entregadas marcadas en la columna de devolución.", icon="⚡")
                             st.rerun()
 
         nom_dev = d2.text_input("Nombre Completo *", value=nom_sug, key=f"dev_nom_{dnonce}").strip().upper()
         ciu_dev = d3.text_input("Ciudad / Sede", value=ciu_sug, key=f"dev_ciu_{dnonce}").strip().upper()
 
-        d4, d5, d6 = st.columns(3)
+        d4, d5, d6, d7 = st.columns([1.3, 1.0, 0.9, 1.0])
         mot_dev = d4.selectbox("Motivo de Devolución *", MOTIVOS_DEVOLUCION, key=f"dev_mot_{dnonce}")
-        f_dev = d5.date_input("Fecha de Devolución", value=date.today(), key=f"dev_fec_{dnonce}")
-        obs_dev = d6.text_input("Observaciones", placeholder="Ej: Botas rotas por uso, camisa sin estrenar...", key=f"dev_obs_{dnonce}")
+        car_dev = d5.text_input("Cargo (Carta)", value=car_sug, key=f"dev_car_{dnonce}").strip().upper()
+        area_dev = d6.selectbox("Área (Carta)", AREAS_EMPRESA, key=f"dev_area_{dnonce}")
+        resp_dev = d7.text_input("Responsable (Carta)", value=PARAMS.get("RESPONSABLE_DEFAULT", user["nombre"].upper()), key=f"dev_resp_{dnonce}").strip().upper()
+
+        d8, d9 = st.columns([1.0, 2.2])
+        f_dev = d8.date_input("Fecha de Devolución", value=date.today(), key=f"dev_fec_{dnonce}")
+        obs_dev = d9.text_input("Observaciones", placeholder="Ej: Botas rotas por uso, camisa sin estrenar...", key=f"dev_obs_{dnonce}")
 
         st.divider()
         filtro_gen_dev = st.radio(
@@ -2778,7 +3143,7 @@ def render_tab_devoluciones():
         items_dev_ok_live = []
         items_dev_falt_live = []
 
-        # COLUMNA IZQUIERDA: PRENDAS QUE SÍ DEVUELVE (Desplegable + Checkboxes)
+        # COLUMNA IZQUIERDA: PRENDAS QUE SÍ DEVUELVE
         with col_ok:
             st.markdown("#### ✅ Prendas que SÍ Devuelve")
             for _, gm in grupos_dev.iterrows():
@@ -2803,21 +3168,24 @@ def render_tab_devoluciones():
                         with cols_grid[idx_t % n_cols]:
                             marcado = st.checkbox(f"Talla **{talla_i}**", key=f"dok_chk_{dnonce}_{sku_i}")
                             if marcado:
-                                q_i = st.number_input(
+                                sc1, sc2 = st.columns([0.75, 1.45])
+                                q_i = sc1.number_input(
                                     "Cant.", min_value=1, max_value=50, value=1, step=1,
                                     key=f"dok_qty_{dnonce}_{sku_i}"
                                 )
+                                fis_i = sc2.selectbox(
+                                    "Condición (Carta)",
+                                    CONDICIONES_FISICAS_DEV,
+                                    index=1,  # INTERMEDIO
+                                    key=f"dok_fis_{dnonce}_{sku_i}"
+                                )
+                                dst_def_idx = 3 if fis_i == "DETERIORADO" else (1 if fis_i == "BUENO" else 2)
                                 dst_i = st.selectbox(
-                                    "Destino",
+                                    "Destino en Inventario",
                                     list(DESTINOS_DEVOLUCION.keys()),
-                                    index=2,  # CUARENTENA por defecto
+                                    index=dst_def_idx,
                                     format_func=lambda k: DESTINOS_DEVOLUCION[k].split(" (")[0],
                                     key=f"dok_dst_{dnonce}_{sku_i}"
-                                )
-                                fis_i = st.text_input(
-                                    "Estado físico",
-                                    value="Buen estado / Revisar",
-                                    key=f"dok_fis_{dnonce}_{sku_i}"
                                 )
                                 items_dev_ok_live.append({
                                     "sku": sku_i,
@@ -2826,10 +3194,10 @@ def render_tab_devoluciones():
                                     "talla": talla_i,
                                     "cantidad": int(q_i),
                                     "destino": dst_i,
-                                    "estado_fisico": fis_i.strip()
+                                    "estado_fisico": fis_i
                                 })
 
-        # COLUMNA DERECHA: PRENDAS NO DEVUELTAS / DESCUENTO NÓMINA (Desplegable + Checkboxes)
+        # COLUMNA DERECHA: PRENDAS NO DEVUELTAS / DESCUENTO NÓMINA
         with col_fa:
             st.markdown("#### ❌ Prendas NO Devueltas (Descuento Nómina)")
             for _, gm in grupos_dev.iterrows():
@@ -2875,7 +3243,6 @@ def render_tab_devoluciones():
                                     "valor_descuento": float(val_f)
                                 })
 
-        # Resumen consolidado de devolución y descuento
         st.divider()
         st.markdown("**📋 Resumen de Devolución / Liquidación:**")
         if not items_dev_ok_live and not items_dev_falt_live:
@@ -2888,7 +3255,7 @@ def render_tab_devoluciones():
                     st.caption("Ninguna prenda devuelta marcada.")
                 else:
                     for it in items_dev_ok_live:
-                        st.markdown(f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) **T.{it['talla']}** → `{it['destino']}`")
+                        st.markdown(f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) **T.{it['talla']}** `{it['estado_fisico']}` → `{it['destino']}`")
             with r_fa:
                 st.markdown("**❌ Faltantes / Descuento:**")
                 tot_desc = sum(x["valor_descuento"] for x in items_dev_falt_live)
@@ -2900,7 +3267,7 @@ def render_tab_devoluciones():
                     st.error(f"💸 **Total a descontar en liquidación/nómina:** {fmt_cop(tot_desc)}")
 
             bd1, bd2 = st.columns([2.5, 1])
-            if bd1.button("💾 Registrar Devolución y Generar Paz y Salvo (.PDF)", type="primary", use_container_width=True, key="btn_save_dev"):
+            if bd1.button("💾 Registrar Devolución y Generar Carta Oficial (.DOCX + .PDF)", type="primary", use_container_width=True, key="btn_save_dev"):
                 if not ced_dev or not nom_dev:
                     st.error("Cédula y Nombre son obligatorios.")
                 else:
@@ -2923,20 +3290,36 @@ def render_tab_devoluciones():
                             "observaciones": obs_dev.strip()
                         }, "⏳ Registrando devolución y actualizando inventarios...")
 
-                        if REPORTLAB_OK:
-                            pdf_ps = generar_pdf_paz_y_salvo({
+                        dev_doc_payload = {
+                            "id_dev": res["id_dev"],
+                            "fecha_dev": f_dev.strftime("%Y-%m-%d"),
+                            "cedula": ced_dev,
+                            "nombre_colab": nom_dev,
+                            "cargo": car_dev,
+                            "area": area_dev,
+                            "responsable": resp_dev,
+                            "ciudad": ciu_dev,
+                            "motivo_dev": mot_dev,
+                            "items_devueltos": items_dev_ok_live,
+                            "items_faltantes": items_dev_falt_live,
+                            "valor_descuento_nomina": tot_desc_calc,
+                            "observaciones": obs_dev.strip(),
+                            "actor": user["nombre"]
+                        }
+
+                        # 1. Generar Carta Oficial de Devolución (.DOCX)
+                        if obtener_ruta_plantilla_devolucion():
+                            dev_docx_b = generar_carta_devolucion_docx(dev_doc_payload)
+                            st.session_state.ultima_dev_docx = {
                                 "id_dev": res["id_dev"],
-                                "fecha_dev": f_dev.strftime("%Y-%m-%d"),
-                                "cedula": ced_dev,
-                                "nombre_colab": nom_dev,
-                                "ciudad": ciu_dev,
-                                "motivo_dev": mot_dev,
-                                "items_devueltos": items_dev_ok_live,
-                                "items_faltantes": items_dev_falt_live,
-                                "valor_descuento_nomina": tot_desc_calc,
-                                "observaciones": obs_dev.strip(),
-                                "actor": user["nombre"]
-                            })
+                                "nombre": nom_dev,
+                                "bytes": dev_docx_b,
+                                "filename": f"CARTA_DEVOLUCION_DOTACION_{ced_dev}_{res['id_dev']}.docx"
+                            }
+
+                        # 2. Generar soporte Paz y Salvo / Descuento Nómina (.PDF)
+                        if REPORTLAB_OK:
+                            pdf_ps = generar_pdf_paz_y_salvo(dev_doc_payload)
                             st.session_state.ultimo_paz_salvo_pdf = {
                                 "id_dev": res["id_dev"],
                                 "nombre": nom_dev,
@@ -2948,7 +3331,7 @@ def render_tab_devoluciones():
                         limpiar_cache()
                         st.session_state.ultimo_aviso_dev = (
                             f"✅ **Devolución {res['id_dev']} registrada** para **{nom_dev}** (CC {ced_dev}). "
-                            "El inventario fue actualizado y el formulario quedó limpio."
+                            "El inventario fue actualizado y tus documentos están listos para descargar abajo."
                         )
                         st.rerun()
                     except Exception as e:
@@ -2958,22 +3341,73 @@ def render_tab_devoluciones():
                 _limpiar_formulario_devolucion()
                 st.rerun()
 
-        if st.session_state.ultimo_paz_salvo_pdf:
-            ps = st.session_state.ultimo_paz_salvo_pdf
-            st.download_button(
-                f"⬇️ Descargar {ps['filename']}",
-                data=ps["bytes"],
-                file_name=ps["filename"],
-                mime="application/pdf",
-                type="primary",
-                use_container_width=True
-            )
+        # Botones de descarga inmediata de Carta Word + Paz y Salvo PDF
+        if st.session_state.get("ultima_dev_docx") or st.session_state.get("ultimo_paz_salvo_pdf"):
+            st.markdown("##### 📄 Documentos de la Última Devolución Registrada:")
+            dd1, dd2 = st.columns(2)
+            if st.session_state.get("ultima_dev_docx"):
+                ud = st.session_state.ultima_dev_docx
+                dd1.download_button(
+                    f"⬇️ Descargar Carta Devolución Oficial (.DOCX)",
+                    data=ud["bytes"],
+                    file_name=ud["filename"],
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    type="primary",
+                    use_container_width=True,
+                    key="dl_last_dev_docx"
+                )
+            if st.session_state.get("ultimo_paz_salvo_pdf"):
+                ps = st.session_state.ultimo_paz_salvo_pdf
+                dd2.download_button(
+                    f"📕 Descargar Paz y Salvo / Descuento (.PDF)",
+                    data=ps["bytes"],
+                    file_name=ps["filename"],
+                    mime="application/pdf",
+                    use_container_width=True,
+                    key="dl_last_dev_pdf"
+                )
 
         if not df_dev.empty:
             st.divider()
-            st.markdown("#### 📋 Historial de Devoluciones y Liquidados")
+            st.markdown("#### 📋 Historial de Devoluciones y Re-descarga de Cartas (.DOCX)")
             cols_dv = [c for c in ["ID_DEV", "FECHA_DEV", "CEDULA", "NOMBRE_COLAB", "MOTIVO_DEV", "DESTINO_INVENTARIO", "VALOR_DESCUENTO_NOMINA", "PAZ_Y_SALVO_ESTADO", "OBSERVACIONES"] if c in df_dev.columns]
-            st.dataframe(df_dev[cols_dv].iloc[::-1], use_container_width=True, hide_index=True)
+            df_dv_rev = df_dev.iloc[::-1].copy()
+            st.dataframe(df_dv_rev[cols_dv], use_container_width=True, hide_index=True)
+
+            if obtener_ruta_plantilla_devolucion() and not df_dv_rev.empty:
+                rd1, rd2 = st.columns([2.2, 1])
+                id_dev_re = rd1.selectbox(
+                    "Re-descargar Carta de Devolución (.DOCX):",
+                    options=df_dv_rev["ID_DEV"].tolist(),
+                    format_func=lambda x: f"{x} — {df_dv_rev.loc[df_dv_rev['ID_DEV']==x, 'NOMBRE_COLAB'].values[0]} (CC: {df_dv_rev.loc[df_dv_rev['ID_DEV']==x, 'CEDULA'].values[0]})",
+                    key="sel_reimp_dev"
+                )
+                fila_dr = df_dv_rev[df_dv_rev["ID_DEV"] == id_dev_re].iloc[0]
+                try:
+                    its_dr = json.loads(fila_dr.get("ITEMS_DEVUELTOS_JSON", "[]") or "[]")
+                    b_dr = generar_carta_devolucion_docx({
+                        "id_dev": fila_dr.get("ID_DEV", ""),
+                        "fecha_dev": fila_dr.get("FECHA_DEV", date.today()),
+                        "cedula": fila_dr.get("CEDULA", ""),
+                        "nombre_colab": fila_dr.get("NOMBRE_COLAB", ""),
+                        "cargo": "MENSAJERO",
+                        "area": "OPERATIVA",
+                        "responsable": PARAMS.get("RESPONSABLE_DEFAULT", "CAMILO BERRIO"),
+                        "motivo_dev": fila_dr.get("MOTIVO_DEV", ""),
+                        "items_devueltos": its_dr
+                    })
+                    rd2.write("")
+                    rd2.write("")
+                    rd2.download_button(
+                        "⬇️ Re-descargar Carta (.DOCX)",
+                        data=b_dr,
+                        file_name=f"CARTA_DEVOLUCION_DOTACION_{fila_dr.get('CEDULA','')}_{id_dev_re}.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        use_container_width=True,
+                        key="btn_reimp_dev_docx"
+                    )
+                except Exception as e:
+                    rd2.warning(f"No se pudo regenerar: {e}")
 
     with sub2:
         st.markdown("#### 🧼 Stock Pendiente en Cuarentena / Lavandería")
@@ -3097,6 +3531,40 @@ def render_tab_custodia():
                             st.rerun()
                         except Exception as e:
                             st.error(f"Error: {e}")
+
+    st.divider()
+    with st.expander("🏷️ Generar Rótulo de Despacho Intermunicipal Individual (08_ROTULO_DESPACHO_INTERMUNICIPAL.docx)", expanded=False):
+        st.caption("Útil para rotular cajas o paquetes enviados por terminal a cualquier ciudad diferente a Cali, Jamundí, Yumbo y Palmira.")
+        rt1, rt2, rt3, rt4 = st.columns(4)
+        r_ciu = rt1.text_input("Ciudad Destino (Terminal) *", placeholder="Ej: BOGOTA / MEDELLIN / PEREIRA", key="cus_rot_ciu").strip().upper()
+        r_nom = rt2.text_input("Nombre Destinatario *", placeholder="Nombre de quien reclama", key="cus_rot_nom").strip().upper()
+        r_ced = rt3.text_input("Cédula Destinatario *", key="cus_rot_ced").strip()
+        r_cel = rt4.text_input("Celular Destinatario *", key="cus_rot_cel").strip()
+        r_ref = st.text_input("Referencia del envío", value="ENVÍO DOTACIÓN SERGEM", key="cus_rot_ref").strip().upper()
+
+        if r_ciu and not requiere_despacho_intermunicipal(r_ciu):
+            st.info("🏢 Nota: Cali, Jamundí, Yumbo y Palmira normalmente reclaman presencialmente en la sede principal de Cali.")
+
+        if r_ciu and r_nom and r_ced and obtener_ruta_plantilla_rotulo():
+            b_rot_cus = generar_rotulo_despacho_docx({
+                "ciudad_destino": r_ciu,
+                "nombre_colab": r_nom,
+                "cedula": r_ced,
+                "celular": r_cel,
+                "referencia": r_ref
+            })
+            c_sl = re.sub(r"[^A-Z0-9]+", "_", _normalizar_sin_tildes(r_ciu)).strip("_")
+            st.download_button(
+                f"🏷️ Descargar Rótulo de Despacho a {r_ciu} (.DOCX)",
+                data=b_rot_cus,
+                file_name=f"ROTULO_DESPACHO_{c_sl}_{r_ced}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                type="primary",
+                use_container_width=True,
+                key="btn_dl_cus_rot"
+            )
+        else:
+            st.caption("Completa Ciudad Destino, Nombre y Cédula para habilitar la descarga del rótulo.")
 
 # ==============================================================================
 # PESTAÑA 6: REQUISICIONES DE COMPRA (AUTOMÁTICAS DESDE ROP)
