@@ -1855,7 +1855,7 @@ def _cb_marcar_lote_descargado():
         ac["descargada"] = True
 
 def render_tab_entregas():
-    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta.
+    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta.")
     st.caption(
         "Al generar el acta, el inventario se descuenta inmediatamente y el formulario se limpia para atender al siguiente colaborador. "
         "Puedes descargar cada acta al instante o adelantar varias actas seguidas e imprimirlas todas juntas desde la bandeja de impresión."
