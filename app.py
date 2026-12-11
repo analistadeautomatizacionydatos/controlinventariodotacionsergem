@@ -1469,7 +1469,7 @@ def render_tab_tablero():
 # PESTAÑA 2: ENTREGAS DE DOTACIÓN Y GENERACIÓN DE ACTA (.DOCX)
 # ==============================================================================
 def render_tab_entregas():
-    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta (05_CARTA_ENTREGA_DOTACION.docx)")
+    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta.")
     st.caption("Descuenta automáticamente del inventario y genera el acta oficial de SERGEM con consecutivo único para reemplazar la del kit de contratación.")
 
     # Puente opcional con Portal de Requerimientos (app_v18.py)
