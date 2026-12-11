@@ -1554,7 +1554,7 @@ if st.session_state.inv_user is None:
         </div>
         """, unsafe_allow_html=True)
         with st.form("login_inv_form"):
-            u_in = st.text_input("Usuario", placeholder="Ej: juan.camilo / don.jose / admin").strip().lower()
+            u_in = st.text_input("Usuario", placeholder="").strip().lower()
             p_in = st.text_input("PIN / Contraseña", type="password", placeholder="••••")
             if st.form_submit_button("Ingresar al Sistema", type="primary", use_container_width=True):
                 if u_in in usuarios_activos and str(p_in).strip() == str(usuarios_activos[u_in]["pin"]).strip():
@@ -1855,7 +1855,7 @@ def _cb_marcar_lote_descargado():
         ac["descargada"] = True
 
 def render_tab_entregas():
-    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta (05_CARTA_ENTREGA_DOTACION.docx)")
+    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta.
     st.caption(
         "Al generar el acta, el inventario se descuenta inmediatamente y el formulario se limpia para atender al siguiente colaborador. "
         "Puedes descargar cada acta al instante o adelantar varias actas seguidas e imprimirlas todas juntas desde la bandeja de impresión."
