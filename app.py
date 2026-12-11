@@ -1,0 +1,2526 @@
+import streamlit as st
+import streamlit.components.v1 as components
+import pandas as pd
+import requests
+from datetime import datetime, date, timedelta
+import time
+import os
+import re
+import io
+import json
+import copy
+import math
+import base64
+import hashlib
+import html
+import docx
+from docx.shared import Pt
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+try:
+    from PIL import Image
+    PIL_OK = True
+except Exception:
+    PIL_OK = False
+
+try:
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.lib import colors
+    from reportlab.lib.units import inch
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import (
+        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
+        PageBreak, Image as RLImage
+    )
+    REPORTLAB_OK = True
+except Exception:
+    REPORTLAB_OK = False
+
+try:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    OPENPYXL_OK = True
+except Exception:
+    OPENPYXL_OK = False
+
+# ==============================================================================
+# CONFIGURACIÓN DE PÁGINA, ÍCONO, LOGO Y PLANTILLA CORPORATIVA
+# ==============================================================================
+ICON_PATH = "sergem.ico" if os.path.exists("sergem.ico") else "📦"
+LOGO_PATH = "sergemLogo.png" if os.path.exists("sergemLogo.png") else None
+
+def obtener_ruta_plantilla_acta():
+    for cand in [
+        "05_CARTA_ENTREGA_DOTACION.docx",
+        os.path.join("plantillas", "05_CARTA_ENTREGA_DOTACION.docx"),
+        "CARTA ENTREGA DOTACION.docx"
+    ]:
+        if os.path.exists(cand):
+            return cand
+    return None
+
+st.set_page_config(
+    page_title="SERGEM S.A.S. | Control de Inventario de Dotación",
+    page_icon=ICON_PATH,
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# ==============================================================================
+# CSS CORPORATIVO SERGEM (MISMO ESTÁNDAR VISUAL QUE PORTAL DE REQUERIMIENTOS)
+# ==============================================================================
+st.markdown("""
+<style>
+    :root { color-scheme: light only; }
+    .stApp {
+        background-color: #F4F6F9 !important;
+        color: #1E293B !important;
+    }
+
+    [data-stale="true"] {
+        opacity: 1 !important;
+        transition: none !important;
+        cursor: wait !important;
+    }
+    [data-stale="true"] button {
+        pointer-events: none !important;
+        opacity: 0.45 !important;
+        cursor: wait !important;
+    }
+
+    div[data-testid="stSpinner"] {
+        position: fixed !important;
+        top: 18px !important;
+        left: 50% !important;
+        transform: translateX(-50%) !important;
+        z-index: 999999 !important;
+        background-color: #FFFFFF !important;
+        color: #0F172A !important;
+        padding: 10px 22px !important;
+        border-radius: 10px !important;
+        border: 1px solid #CBD5E1 !important;
+        border-left: 5px solid #D90429 !important;
+        box-shadow: 0 6px 20px rgba(15, 23, 42, 0.16) !important;
+        font-weight: 600 !important;
+    }
+    div[data-testid="stSpinner"] * {
+        color: #0F172A !important;
+        background-color: transparent !important;
+    }
+
+    #MainMenu {display: none !important; visibility: hidden !important;}
+    footer {display: none !important; visibility: hidden !important;}
+    [data-testid="stToolbarActions"] {display: none !important; visibility: hidden !important;}
+    [data-testid="stDecoration"] {display: none !important; visibility: hidden !important;}
+    [data-testid="stStatusWidget"] {display: none !important; visibility: hidden !important;}
+    .stDeployButton {display: none !important; visibility: hidden !important;}
+    div[class*="viewerBadge"] {display: none !important; visibility: hidden !important;}
+    button[title="View app source on GitHub"] {display: none !important;}
+    a[href*="github.com"] {display: none !important;}
+    a[href*="streamlit.io"] {display: none !important;}
+
+    header[data-testid="stHeader"] { background-color: transparent !important; }
+
+    section[data-testid="stSidebar"] {
+        background-color: #FFFFFF !important;
+        border-right: 1px solid #E2E8F0 !important;
+    }
+    section[data-testid="stSidebar"] * { color: #1E293B !important; }
+
+    .sergem-header {
+        background: linear-gradient(135deg, #1E293B 0%, #0F172A 100%);
+        border-bottom: 4px solid #D90429;
+        padding: 16px 22px;
+        border-radius: 12px;
+        color: #FFFFFF !important;
+        margin-bottom: 16px;
+        box-shadow: 0 4px 12px rgba(15, 23, 42, 0.10);
+    }
+    .sergem-header h1 {
+        color: #FFFFFF !important;
+        font-size: 1.45rem !important;
+        margin: 0 !important;
+        font-weight: 700 !important;
+    }
+    .sergem-header p {
+        color: #CBD5E1 !important;
+        font-size: 0.9rem !important;
+        margin: 4px 0 0 0 !important;
+    }
+
+    .kpi-card {
+        background-color: #FFFFFF;
+        border-radius: 10px 10px 4px 4px;
+        padding: 12px 16px;
+        border: 1px solid #E2E8F0;
+        border-left: 5px solid #D90429;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.04);
+        margin-bottom: 4px;
+    }
+    .kpi-card.dark { border-left-color: #1E293B; }
+    .kpi-card.amber { border-left-color: #F59E0B; }
+    .kpi-card.emerald { border-left-color: #10B981; }
+    .kpi-card.blue { border-left-color: #2563EB; }
+    .kpi-card.active-kpi {
+        background-color: #FFF1F2;
+        border-color: #D90429;
+    }
+    .kpi-title {
+        font-size: 0.72rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        color: #64748B !important;
+        letter-spacing: 0.4px;
+        margin-bottom: 3px;
+    }
+    .kpi-value {
+        font-size: 1.55rem;
+        font-weight: 800;
+        color: #0F172A !important;
+        line-height: 1.15;
+    }
+    .kpi-sub {
+        font-size: 0.72rem;
+        color: #64748B !important;
+        margin-top: 3px;
+    }
+
+    .stock-bar {
+        background-color: #FFFFFF;
+        border: 1px solid #E2E8F0;
+        border-radius: 10px;
+        padding: 10px 16px;
+        margin-top: 8px;
+        margin-bottom: 14px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+        justify-content: space-between;
+        box-shadow: 0 1px 4px rgba(0,0,0,0.03);
+    }
+    .stock-chip {
+        background: #F8FAFC;
+        border: 1px solid #E2E8F0;
+        border-radius: 8px;
+        padding: 5px 11px;
+        font-size: 0.82rem;
+        font-weight: 600;
+        color: #1E293B;
+    }
+    .stock-badge {
+        background: #D90429;
+        color: #FFFFFF !important;
+        padding: 2px 8px;
+        border-radius: 12px;
+        font-weight: 800;
+        margin-left: 5px;
+        font-size: 0.78rem;
+    }
+    .stock-badge.dark { background: #1E293B; }
+    .stock-badge.emerald { background: #059669; }
+    .stock-badge.amber { background: #D97706; }
+
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 6px;
+        background-color: #E2E8F0;
+        padding: 5px;
+        border-radius: 10px;
+        flex-wrap: wrap;
+    }
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 7px;
+        padding: 8px 14px;
+        font-weight: 600;
+        color: #334155 !important;
+    }
+    .stTabs [aria-selected="true"] {
+        background-color: #FFFFFF !important;
+        color: #D90429 !important;
+        box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+    }
+
+    button[kind="primary"], .stButton > button[data-testid="baseButton-primary"] {
+        background-color: #D90429 !important;
+        color: #FFFFFF !important;
+        border: none !important;
+        font-weight: 600 !important;
+        border-radius: 8px !important;
+    }
+    button[kind="primary"]:hover {
+        background-color: #B90322 !important;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# ==============================================================================
+# CATÁLOGOS, CONSTANTES Y PERMISOS
+# ==============================================================================
+MESES_ES = {
+    1: "enero", 2: "febrero", 3: "marzo", 4: "abril", 5: "mayo", 6: "junio",
+    7: "julio", 8: "agosto", 9: "septiembre", 10: "octubre", 11: "noviembre", 12: "diciembre"
+}
+
+CATEGORIAS_SKU = [
+    "Vestuario Operativo",
+    "Calzado Seguridad",
+    "Dotación Administrativa",
+    "Calzado Administrativo",
+    "Accesorios y Equipos",
+    "EPP y Consumibles",
+    "Activos e Identificación"
+]
+
+TIPOS_ACTIVO = ["Dotación", "Equipo Retornable", "Activo Retornable", "Consumible"]
+GENEROS_SKU = ["HOMBRE", "MUJER", "UNISEX"]
+UNIDADES_SKU = ["UND", "PAR", "KIT", "CAJA"]
+
+MOTIVOS_ENTREGA = [
+    "Ingreso Nuevo",
+    "Dotación Periódica de Ley (I / II / III Periodo)",
+    "Reposición por Avería / Desgaste",
+    "Prestación de Servicios",
+    "Cambio de Talla",
+    "Servicio Especial / Temporada"
+]
+
+MOTIVOS_DEVOLUCION = [
+    "Retiro Voluntario / Renuncia",
+    "Terminación de Contrato / Despido",
+    "No Ingresó / Desistió Post-Firma",
+    "Cambio por Mal Estado / Avería",
+    "Cambio de Talla",
+    "Devolución de Activo / Equipo"
+]
+
+DESTINOS_DEVOLUCION = {
+    "NUEVO_SIN_USO": "🟢 Nuevo sin uso (Reingresa a Stock Nuevo)",
+    "RECUPERADO": "🔵 Recuperado Apto (Stock Recuperado, costo $0)",
+    "CUARENTENA": "🟡 Cuarentena / Lavandería (Pendiente revisión)",
+    "BAJA": "🔴 Mal Estado / Baja Definitiva (No suma a stock)"
+}
+
+AREAS_EMPRESA = ["OPERATIVA", "ADMINISTRATIVA", "COMERCIAL", "LOGÍSTICA"]
+ROLES_SISTEMA = ["Administrador", "Gerencia", "Contratación y Bodega", "Consulta"]
+
+COLS_SKU = [
+    "SKU", "CATEGORIA", "PRENDA", "GENERO", "TALLA", "TIPO_ACTIVO", "UNIDAD",
+    "STOCK_NUEVO", "STOCK_RECUPERADO", "STOCK_CUARENTENA", "STOCK_EN_CUSTODIA",
+    "COSTO_PROMEDIO", "ULTIMO_COSTO", "PROVEEDOR_HABITUAL",
+    "DEMANDA_MENSUAL_EST", "LEAD_TIME_DIAS", "STOCK_SEGURIDAD",
+    "PUNTO_REORDEN", "STOCK_MAXIMO", "ACTIVO", "ULTIMA_ACTUALIZACION"
+]
+
+COLS_KARDEX = [
+    "ID_MOV", "FECHA_HORA", "FECHA_MOV", "TIPO_MOV", "SUBTIPO_MOTIVO",
+    "SKU", "PRENDA", "TALLA", "ESTADO_PRENDA", "CANTIDAD", "MOV_SIGNO",
+    "COSTO_UNITARIO", "COSTO_TOTAL", "SALDO_POST_NUEVO", "SALDO_POST_RECUP",
+    "BODEGA_ORIGEN", "BODEGA_DESTINO", "CEDULA_COLAB", "NOMBRE_COLAB",
+    "CENTRO_COSTO", "DOC_REFERENCIA", "USUARIO", "OBSERVACIONES"
+]
+
+# ==============================================================================
+# CONEXIÓN APPS SCRIPT, SEGURIDAD Y HELPERS
+# ==============================================================================
+def get_inv_url():
+    if "APPS_SCRIPT_INV_URL" in st.secrets:
+        return st.secrets["APPS_SCRIPT_INV_URL"]
+    if "APPS_SCRIPT_URL" in st.secrets:
+        return st.secrets["APPS_SCRIPT_URL"]
+    raise KeyError("Configura APPS_SCRIPT_INV_URL en Streamlit Secrets.")
+
+def get_req_bridge_url():
+    """URL opcional del Apps Script del Portal de Requerimientos (app_v18.py) para importar candidatos."""
+    return st.secrets.get("APPS_SCRIPT_REQ_URL", "")
+
+def generar_token_sesion(usuario, pin):
+    llave = f"SERGEM_INV_2026_{usuario}_{pin}_{get_inv_url()[:20]}"
+    firma = hashlib.sha256(llave.encode("utf-8")).hexdigest()[:24]
+    return f"{usuario}:{firma}"
+
+def validar_token_sesion(token_str, usuarios_dict):
+    if not token_str or ":" not in str(token_str):
+        return None
+    u_part, firma_part = str(token_str).split(":", 1)
+    u_key = u_part.strip().lower()
+    if u_key in usuarios_dict:
+        esperado = generar_token_sesion(u_key, usuarios_dict[u_key]["pin"])
+        if f"{u_key}:{firma_part}" == esperado:
+            return usuarios_dict[u_key]
+    return None
+
+def obtener_permisos_rol(rol_str):
+    r = str(rol_str).strip().lower()
+    if "admin" in r or "gerencia" in r:
+        return ["tablero", "entregas", "compras", "devoluciones", "custodia", "requisiciones", "aprobar_req", "kardex", "catalogo", "conteo", "admin"]
+    if "contrataci" in r or "bodega" in r:
+        return ["tablero", "entregas", "compras", "devoluciones", "custodia", "requisiciones", "kardex", "conteo"]
+    return ["tablero", "kardex"]
+
+def fmt_cop(val):
+    try:
+        return f"${int(round(float(val))):,}".replace(",", ".")
+    except Exception:
+        return "$0"
+
+def fecha_larga_es(d_obj):
+    if isinstance(d_obj, str):
+        dt = pd.to_datetime(d_obj, errors="coerce")
+        d_obj = dt.date() if not pd.isna(dt) else date.today()
+    return f"{d_obj.day:02d} de {MESES_ES[d_obj.month]} del {d_obj.year}"
+
+def limpiar_texto_pdf(texto):
+    if texto is None or (isinstance(texto, float) and pd.isna(texto)):
+        return ""
+    s = str(texto)
+    for em in ["🔴", "🟠", "🟡", "🟢", "🔵", "⚪", "📦", "💰", "🚨", "🧥", "🧊", "✅", "⚠️", "↩️", "🚚", "📝", "🗺️", "📜", "⚙️"]:
+        s = s.replace(em, "")
+    s = "".join(ch for ch in s if 32 <= ord(ch) <= 255)
+    s = re.sub(r"\s+", " ", s).strip()
+    return html.escape(s, quote=False)
+
+def preparar_archivo_soporte(uploaded_file):
+    raw_bytes = uploaded_file.getvalue()
+    mime = uploaded_file.type or "application/octet-stream"
+    fname = uploaded_file.name
+    if PIL_OK and mime.startswith("image/"):
+        try:
+            img = Image.open(io.BytesIO(raw_bytes))
+            if img.mode in ("RGBA", "P"):
+                img = img.convert("RGB")
+            img.thumbnail((1400, 1400))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=76, optimize=True)
+            raw_bytes = buf.getvalue()
+            mime = "image/jpeg"
+            if not fname.lower().endswith(".jpg"):
+                fname = os.path.splitext(fname)[0] + ".jpg"
+        except Exception:
+            pass
+    return base64.b64encode(raw_bytes).decode("utf-8"), mime, fname
+
+def descargar_archivo_drive(file_id):
+    url = get_inv_url()
+    resp = requests.get(url, params={"action": "get_file", "file_id": file_id}, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") != "ok":
+        raise Exception(data.get("message", "No se pudo descargar archivo de Drive"))
+    return base64.b64decode(data["base64"]), data.get("mimeType", ""), data.get("name", "soporte")
+
+@st.cache_data(ttl=20, show_spinner=False)
+def cargar_datos_inventario():
+    url = get_inv_url()
+    resp = requests.get(url, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") != "ok":
+        raise Exception(data.get("message", "Error leyendo base de datos en Apps Script"))
+
+    def to_df(key, default_cols=None):
+        rows = data.get(key, [])
+        if rows:
+            return pd.DataFrame(rows)
+        return pd.DataFrame(columns=default_cols or [])
+
+    df_sku = to_df("skus", COLS_SKU)
+    df_kar = to_df("kardex", COLS_KARDEX)
+    df_act = to_df("actas")
+    df_com = to_df("compras")
+    df_dev = to_df("devoluciones")
+    df_req = to_df("requisiciones")
+    df_cus = to_df("custodia")
+    df_bod = to_df("bodegas")
+    df_prv = to_df("proveedores")
+    df_usr = to_df("usuarios")
+    df_par = to_df("parametros")
+    df_his = to_df("historial")
+
+    if not df_sku.empty:
+        num_cols = [
+            "STOCK_NUEVO", "STOCK_RECUPERADO", "STOCK_CUARENTENA", "STOCK_EN_CUSTODIA",
+            "COSTO_PROMEDIO", "ULTIMO_COSTO", "DEMANDA_MENSUAL_EST", "LEAD_TIME_DIAS",
+            "STOCK_SEGURIDAD", "PUNTO_REORDEN", "STOCK_MAXIMO"
+        ]
+        for c in num_cols:
+            if c in df_sku.columns:
+                df_sku[c] = pd.to_numeric(df_sku[c], errors="coerce").fillna(0)
+        df_sku["VALOR_STOCK_NUEVO"] = df_sku["STOCK_NUEVO"] * df_sku["COSTO_PROMEDIO"]
+        df_sku["STOCK_TOTAL_DISP"] = df_sku["STOCK_NUEVO"] + df_sku["STOCK_RECUPERADO"]
+
+        def calc_semaforo(r):
+            stk = r["STOCK_NUEVO"]
+            rop = r["PUNTO_REORDEN"]
+            smx = r["STOCK_MAXIMO"]
+            dem = r["DEMANDA_MENSUAL_EST"]
+            if stk <= 0 and (rop > 0 or dem > 0):
+                return "🔴 AGOTADO", 1
+            if rop > 0 and stk <= rop:
+                return "🟠 PEDIR YA (<= ROP)", 2
+            if rop > 0 and stk <= rop * 1.35:
+                return "🟡 STOCK BAJO", 3
+            if smx > 0 and stk > smx * 1.5 and dem <= 2:
+                return "🔵 EXCEDENTE / HUESO", 5
+            if stk <= 0:
+                return "⚪ SIN MOVIMIENTO", 6
+            return "🟢 ÓPTIMO", 4
+
+        sem = df_sku.apply(calc_semaforo, axis=1)
+        df_sku["ESTADO_STOCK"] = [s[0] for s in sem]
+        df_sku["ORDEN_SEM"] = [s[1] for s in sem]
+
+        def calc_sugerido(r):
+            if r["STOCK_NUEVO"] <= r["PUNTO_REORDEN"] and (r["PUNTO_REORDEN"] > 0 or r["DEMANDA_MENSUAL_EST"] > 0):
+                objetivo = max(r["STOCK_MAXIMO"], r["PUNTO_REORDEN"] + 4)
+                return max(0, int(math.ceil(objetivo - r["STOCK_NUEVO"])))
+            return 0
+
+        df_sku["SUGERIDO_PEDIR"] = df_sku.apply(calc_sugerido, axis=1)
+
+    if not df_kar.empty:
+        for c in ["CANTIDAD", "MOV_SIGNO", "COSTO_UNITARIO", "COSTO_TOTAL"]:
+            if c in df_kar.columns:
+                df_kar[c] = pd.to_numeric(df_kar[c], errors="coerce").fillna(0)
+
+    return {
+        "skus": df_sku, "kardex": df_kar, "actas": df_act, "compras": df_com,
+        "devoluciones": df_dev, "requisiciones": df_req, "custodia": df_cus,
+        "bodegas": df_bod, "proveedores": df_prv, "usuarios": df_usr,
+        "parametros": df_par, "historial": df_his
+    }
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cargar_puente_contratacion():
+    """Lee candidatos y tallas desde el Portal de Requerimientos (app_v18.py) si está configurado."""
+    url_req = get_req_bridge_url()
+    if not url_req:
+        return pd.DataFrame()
+    try:
+        resp = requests.get(url_req, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("status") != "ok":
+            return pd.DataFrame()
+        df_c = pd.DataFrame(data.get("candidatos", []))
+        df_r = pd.DataFrame(data.get("requerimientos", []))
+        df_e = pd.DataFrame(data.get("expedientes", []))
+        if df_c.empty:
+            return pd.DataFrame()
+        # Filtrar aprobados para contratación o contratados recientes
+        df_c = df_c[df_c["ESTADO_CANDIDATO"].isin([
+            "Aprobado - Pasa a Contratación (Juan Camilo)",
+            "Contratado (Ingresó)"
+        ])].copy()
+        if df_c.empty:
+            return pd.DataFrame()
+        if not df_r.empty:
+            df_c = df_c.merge(
+                df_r[["ID_REQ", "CIUDAD", "CLIENTE", "CARGO", "CONTRATO"]],
+                on="ID_REQ", how="left"
+            )
+        if not df_e.empty:
+            cols_e = [c for c in ["ID_CAND", "TALLA_CAMISA", "TALLA_PANTALON", "TALLA_BOTAS"] if c in df_e.columns]
+            df_c = df_c.merge(df_e[cols_e], on="ID_CAND", how="left")
+        return df_c.iloc[::-1].reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame()
+
+def enviar_post_inv(payload, msg="⏳ Guardando transacción en Google Sheets..."):
+    with st.spinner(msg):
+        url = get_inv_url()
+        resp = requests.post(url, json=payload, timeout=90)
+        resp.raise_for_status()
+        res = resp.json()
+        if res.get("status") != "ok":
+            raise Exception(res.get("message", "Error en Apps Script"))
+        return res
+
+def limpiar_cache():
+    st.cache_data.clear()
+
+# ==============================================================================
+# GENERADOR DINÁMICO DE ACTA WORD (05_CARTA_ENTREGA_DOTACION.docx)
+# ==============================================================================
+def _set_cell_text_preserve_font(cell, new_text, bold=None, align=None, font_name="Century Gothic", font_size_pt=None):
+    """Reemplaza el texto de una celda preservando el estilo tipográfico corporativo."""
+    if not cell.paragraphs:
+        p = cell.add_paragraph()
+    else:
+        p = cell.paragraphs[0]
+        # Eliminar párrafos extra si había
+        for extra_p in cell.paragraphs[1:]:
+            extra_p._element.getparent().remove(extra_p._element)
+
+    if align is not None:
+        p.alignment = align
+
+    if p.runs:
+        r0 = p.runs[0]
+        r0.text = str(new_text)
+        if bold is not None:
+            r0.bold = bold
+        if not r0.font.name:
+            r0.font.name = font_name
+        if font_size_pt is not None:
+            r0.font.size = Pt(font_size_pt)
+        for r in p.runs[1:]:
+            r.text = ""
+    else:
+        r0 = p.add_run(str(new_text))
+        r0.font.name = font_name
+        if bold is not None:
+            r0.bold = bold
+        if font_size_pt is not None:
+            r0.font.size = Pt(font_size_pt)
+
+def generar_carta_dotacion_docx(datos_acta, items_entregados):
+    """
+    Genera el documento Word oficial a partir de 05_CARTA_ENTREGA_DOTACION.docx:
+    - Mantiene intacto el logo corporativo, tipografía Century Gothic y cláusulas legales.
+    - Actualiza dinámicamente Periodo, Área, Responsable, Fechas, Nombre, Cédula y Consecutivo.
+    - Construye filas dinámicas en la Tabla 2 con las prendas reales descontadas del inventario.
+    """
+    ruta_pl = obtener_ruta_plantilla_acta()
+    if not ruta_pl:
+        raise FileNotFoundError("No se encontró la plantilla 05_CARTA_ENTREGA_DOTACION.docx en el repositorio.")
+
+    doc = docx.Document(ruta_pl)
+
+    id_acta = str(datos_acta.get("id_acta", "")).strip()
+    nombre = str(datos_acta.get("nombre_colab", "")).strip().upper()
+    cedula = str(datos_acta.get("cedula", "")).strip()
+    area = str(datos_acta.get("area", "OPERATIVA")).strip().upper()
+    responsable = str(datos_acta.get("responsable", "CAMILO BERRIO")).strip().upper()
+    periodo = str(datos_acta.get("periodo_dotacion", "III PERIODO DOTACIÓN 2026")).strip().upper()
+    f_ing_larga = fecha_larga_es(datos_acta.get("fecha_ingreso", date.today()))
+    f_ent_larga = fecha_larga_es(datos_acta.get("fecha_entrega", date.today()))
+
+    # 1. Encabezado corporativo (Tabla 0)
+    if len(doc.tables) >= 1:
+        t0 = doc.tables[0]
+        try:
+            if len(t0.rows) >= 2 and len(t0.columns) >= 4:
+                # Celda Periodo
+                _set_cell_text_preserve_font(t0.rows[1].cells[1], periodo, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
+                # Celda Area (mantiene etiqueta AREA: en P0 y valor en P1)
+                c_area = t0.rows[1].cells[2]
+                if len(c_area.paragraphs) >= 2:
+                    p_val = c_area.paragraphs[1]
+                    if p_val.runs:
+                        p_val.runs[0].text = area
+                        for r in p_val.runs[1:]:
+                            r.text = ""
+                    else:
+                        p_val.text = area
+                # Celda Responsable (mantiene etiqueta RESPONSABLE en P0 y valor en P1)
+                c_resp = t0.rows[1].cells[3]
+                if len(c_resp.paragraphs) >= 2:
+                    p_val = c_resp.paragraphs[1]
+                    if p_val.runs:
+                        p_val.runs[0].text = responsable
+                        for r in p_val.runs[1:]:
+                            r.text = ""
+                    else:
+                        p_val.text = responsable
+        except Exception:
+            pass
+
+    # 2. Tabla de Fechas (Tabla 1) y reemplazos globales de marcadores
+    reemplazos = {
+        "{{NOMBRE}}": nombre,
+        "{{CEDULA}}": cedula,
+        "{{FECHA_INGRESO_LARGA}}": f_ing_larga,
+        "{{FECHA_ENTREGA_LARGA}}": f_ent_larga
+    }
+
+    def proc_p(p):
+        txt = p.text
+        cambio = False
+        for k, v in reemplazos.items():
+            if k in txt:
+                txt = txt.replace(k, v)
+                cambio = True
+        if id_acta and "REF. ENTREGA DOTACIÓN" in txt and id_acta not in txt:
+            txt = f"REF. ENTREGA DOTACIÓN — ACTA N.° {id_acta}"
+            cambio = True
+        if cambio:
+            if p.runs:
+                # Preservar el estilo del primer run con fuente (o runs[0])
+                ref_run = next((r for r in p.runs if r.font.name), p.runs[0])
+                f_name = ref_run.font.name or "Century Gothic"
+                f_bold = ref_run.bold
+                p.runs[0].text = txt
+                p.runs[0].font.name = f_name
+                if f_bold is not None:
+                    p.runs[0].bold = f_bold
+                for r in p.runs[1:]:
+                    r.text = ""
+            else:
+                r = p.add_run(txt)
+                r.font.name = "Century Gothic"
+
+    for p in doc.paragraphs:
+        proc_p(p)
+    for ti, t in enumerate(doc.tables):
+        if ti == 2:
+            continue
+        for row in t.rows:
+            for cell in row.cells:
+                for p in cell.paragraphs:
+                    proc_p(p)
+
+    # 3. Tabla de Artículos Dinámica (Tabla 2)
+    if len(doc.tables) >= 3:
+        t2 = doc.tables[2]
+        if len(t2.rows) >= 2:
+            # Clonar XML de la fila 1 (estilo original de bordes, anchos y Century Gothic)
+            plantilla_tr = copy.deepcopy(t2.rows[1]._tr)
+
+            # Eliminar todas las filas de datos existentes (dejar solo encabezado R0)
+            while len(t2.rows) > 1:
+                t2._tbl.remove(t2.rows[-1]._tr)
+
+            # Insertar una fila por cada prenda entregada
+            for it in items_entregados:
+                nuevo_tr = copy.deepcopy(plantilla_tr)
+                t2._tbl.append(nuevo_tr)
+                row_obj = t2.rows[-1]
+
+                prenda_lbl = str(it.get("prenda", "")).strip().upper()
+                gen_lbl = str(it.get("genero", "")).strip().upper()
+                if gen_lbl in ("HOMBRE", "MUJER") and gen_lbl not in prenda_lbl:
+                    prenda_lbl = f"{prenda_lbl} ({gen_lbl})"
+                cond_lbl = str(it.get("estado_prenda", "NUEVO")).strip().upper()
+                if cond_lbl == "RECUPERADO":
+                    prenda_lbl += " [RECUPERADA]"
+
+                talla_lbl = str(it.get("talla", "UNICA")).strip().upper()
+                cant_lbl = str(int(it.get("cantidad", 1)))
+
+                _set_cell_text_preserve_font(row_obj.cells[0], prenda_lbl, align=WD_ALIGN_PARAGRAPH.LEFT)
+                _set_cell_text_preserve_font(row_obj.cells[1], talla_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
+                _set_cell_text_preserve_font(row_obj.cells[2], cant_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+# ==============================================================================
+# GENERADORES DE REPORTES PDF (REQUISICIÓN, PAZ Y SALVO, INFORME GERENCIAL)
+# ==============================================================================
+def _pdf_header_sergem(titulo, subtitulo, ancho_total=7.5):
+    styles = getSampleStyleSheet()
+    c_slate = colors.HexColor("#1E293B")
+    c_red = colors.HexColor("#D90429")
+    st_t = ParagraphStyle("PTit", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=13, textColor=colors.white, leading=16)
+    st_s = ParagraphStyle("PSub", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, textColor=colors.HexColor("#CBD5E1"), leading=11)
+
+    hdr_txt = [
+        Paragraph(limpiar_texto_pdf(titulo), st_t),
+        Paragraph(limpiar_texto_pdf(subtitulo), st_s),
+    ]
+    if LOGO_PATH and os.path.exists(LOGO_PATH):
+        try:
+            logo = RLImage(LOGO_PATH, width=1.4 * inch, height=0.55 * inch, kind="proportional")
+            tbl = Table([[logo, hdr_txt]], colWidths=[1.6 * inch, (ancho_total - 1.6) * inch])
+        except Exception:
+            tbl = Table([[hdr_txt]], colWidths=[ancho_total * inch])
+    else:
+        tbl = Table([[hdr_txt]], colWidths=[ancho_total * inch])
+
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), c_slate),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+        ("LINEBELOW", (0, 0), (-1, -1), 3, c_red),
+    ]))
+    return tbl
+
+def generar_pdf_requisicion(req_row):
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=0.5 * inch, rightMargin=0.5 * inch, topMargin=0.45 * inch, bottomMargin=0.5 * inch)
+    styles = getSampleStyleSheet()
+    c_slate = colors.HexColor("#1E293B")
+    c_border = colors.HexColor("#CBD5E1")
+    c_zebra = colors.HexColor("#F8FAFC")
+    st_cell = ParagraphStyle("RC", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, leading=11)
+    st_bold = ParagraphStyle("RB", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, leading=11)
+    st_th = ParagraphStyle("RTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, textColor=colors.white)
+
+    id_req = req_row.get("ID_REQ_COMPRA", "")
+    story = [
+        _pdf_header_sergem(
+            f"REQUISICIÓN DE COMPRA DE DOTACIÓN — {id_req}",
+            f"SERGEM MENSAJERÍA S.A.S. | Fecha: {req_row.get('FECHA_SOLICITUD', '')} | Estado: {req_row.get('ESTADO', '')}",
+            7.5
+        ),
+        Spacer(1, 12)
+    ]
+
+    meta = [
+        [Paragraph(f"<b>Solicitado por:</b> {limpiar_texto_pdf(req_row.get('SOLICITADO_POR', ''))}", st_cell),
+         Paragraph(f"<b>Prioridad:</b> {limpiar_texto_pdf(req_row.get('PRIORIDAD', ''))}", st_cell)],
+        [Paragraph(f"<b>Proveedor sugerido:</b> {limpiar_texto_pdf(req_row.get('PROVEEDOR_SUGERIDO', ''))}", st_cell),
+         Paragraph(f"<b>Aprobado por:</b> {limpiar_texto_pdf(req_row.get('APROBADO_POR', 'Pendiente'))}", st_cell)],
+        [Paragraph(f"<b>Observaciones:</b> {limpiar_texto_pdf(req_row.get('OBSERVACIONES', ''))}", st_cell),
+         Paragraph(f"<b>Presupuesto Estimado:</b> {fmt_cop(req_row.get('COSTO_ESTIMADO', 0))}", st_bold)]
+    ]
+    t_meta = Table(meta, colWidths=[4.2 * inch, 3.3 * inch])
+    t_meta.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.6, c_border),
+        ("INNERGRID", (0, 0), (-1, -1), 0.4, c_border),
+        ("BACKGROUND", (0, 0), (-1, -1), c_zebra),
+        ("PADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(t_meta)
+    story.append(Spacer(1, 12))
+
+    try:
+        items = json.loads(req_row.get("DETALLE_JSON", "[]") or "[]")
+    except Exception:
+        items = []
+
+    rows = [[Paragraph(h, st_th) for h in ["SKU", "Prenda / Artículo", "Talla", "Stock Actual", "ROP", "Cant. Pedir", "Costo Est. Unit", "Subtotal Est."]]]
+    tot_und = 0
+    tot_val = 0
+    for it in items:
+        q = int(it.get("cantidad", 0))
+        cu = float(it.get("costo_estimado", 0))
+        sub = q * cu
+        tot_und += q
+        tot_val += sub
+        rows.append([
+            Paragraph(limpiar_texto_pdf(it.get("sku", "")), st_cell),
+            Paragraph(limpiar_texto_pdf(it.get("prenda", "")), st_cell),
+            Paragraph(limpiar_texto_pdf(it.get("talla", "")), st_cell),
+            Paragraph(str(it.get("stock_actual", "")), st_cell),
+            Paragraph(str(it.get("rop", "")), st_cell),
+            Paragraph(f"<b>{q}</b>", st_bold),
+            Paragraph(fmt_cop(cu), st_cell),
+            Paragraph(fmt_cop(sub), st_bold),
+        ])
+    rows.append([
+        Paragraph("<b>TOTAL REQUISICIÓN</b>", st_bold), "", "", "", "",
+        Paragraph(f"<b>{tot_und}</b>", st_bold), "", Paragraph(f"<b>{fmt_cop(tot_val)}</b>", st_bold)
+    ])
+
+    t_det = Table(rows, colWidths=[0.95*inch, 1.85*inch, 0.55*inch, 0.72*inch, 0.55*inch, 0.78*inch, 1.0*inch, 1.1*inch], repeatRows=1)
+    t_det.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), c_slate),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, c_zebra]),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
+        ("GRID", (0, 0), (-1, -1), 0.4, c_border),
+        ("ALIGN", (2, 0), (-1, -1), "CENTER"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(t_det)
+    story.append(Spacer(1, 36))
+
+    firmas = Table([
+        [Paragraph("______________________________<br/><b>Elaborado / Solicitado por</b>", st_cell),
+         Paragraph("______________________________<br/><b>Aprobado por Gerencia (Don José)</b>", st_cell)]
+    ], colWidths=[3.75 * inch, 3.75 * inch])
+    firmas.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
+    story.append(firmas)
+
+    doc.build(story)
+    return buf.getvalue()
+
+def generar_pdf_paz_y_salvo(dev_data):
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=0.55 * inch, rightMargin=0.55 * inch, topMargin=0.45 * inch, bottomMargin=0.5 * inch)
+    styles = getSampleStyleSheet()
+    c_slate = colors.HexColor("#1E293B")
+    c_border = colors.HexColor("#CBD5E1")
+    st_cell = ParagraphStyle("PC", parent=styles["Normal"], fontName="Helvetica", fontSize=9, leading=12)
+    st_bold = ParagraphStyle("PB", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9, leading=12)
+    st_th = ParagraphStyle("PTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, textColor=colors.white)
+
+    id_dev = dev_data.get("id_dev", "")
+    val_desc = float(dev_data.get("valor_descuento_nomina", 0))
+    titulo = "ACTA DE DEVOLUCIÓN Y SOPORTE DE DESCUENTO" if val_desc > 0 else "ACTA DE DEVOLUCIÓN Y PAZ Y SALVO DE DOTACIÓN"
+
+    story = [
+        _pdf_header_sergem(
+            f"{titulo} — {id_dev}",
+            f"SERGEM MENSAJERÍA S.A.S. | Fecha: {dev_data.get('fecha_dev', _hoy_str_py())}",
+            7.4
+        ),
+        Spacer(1, 12)
+    ]
+
+    info_rows = [
+        [Paragraph(f"<b>Colaborador:</b> {limpiar_texto_pdf(dev_data.get('nombre_colab', ''))}", st_cell),
+         Paragraph(f"<b>C.C.:</b> {limpiar_texto_pdf(dev_data.get('cedula', ''))}", st_cell)],
+        [Paragraph(f"<b>Ciudad / Sede:</b> {limpiar_texto_pdf(dev_data.get('ciudad', ''))}", st_cell),
+         Paragraph(f"<b>Motivo:</b> {limpiar_texto_pdf(dev_data.get('motivo_dev', ''))}", st_cell)],
+        [Paragraph(f"<b>Estado Final:</b> {'CON DESCUENTO A NÓMINA' if val_desc > 0 else 'PAZ Y SALVO OK'}", st_bold),
+         Paragraph(f"<b>Valor Descuento Nómina:</b> {fmt_cop(val_desc)}", st_bold)]
+    ]
+    t_inf = Table(info_rows, colWidths=[4.2 * inch, 3.2 * inch])
+    t_inf.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.6, c_border),
+        ("INNERGRID", (0, 0), (-1, -1), 0.4, c_border),
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+        ("PADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(t_inf)
+    story.append(Spacer(1, 12))
+
+    # Items devueltos
+    story.append(Paragraph("1. ELEMENTOS DEVUELTOS POR EL COLABORADOR", st_bold))
+    story.append(Spacer(1, 4))
+    items_dev = dev_data.get("items_devueltos", [])
+    rows_d = [[Paragraph(h, st_th) for h in ["SKU", "Artículo", "Talla", "Cant.", "Estado / Destino"]]]
+    if items_dev:
+        for it in items_dev:
+            rows_d.append([
+                Paragraph(limpiar_texto_pdf(it.get("sku", "")), st_cell),
+                Paragraph(limpiar_texto_pdf(it.get("prenda", "")), st_cell),
+                Paragraph(limpiar_texto_pdf(it.get("talla", "")), st_cell),
+                Paragraph(str(it.get("cantidad", 0)), st_cell),
+                Paragraph(limpiar_texto_pdf(f"{it.get('destino', '')} ({it.get('estado_fisico', '')})"), st_cell)
+            ])
+    else:
+        rows_d.append([Paragraph("No se registraron prendas devueltas.", st_cell), "", "", "", ""])
+
+    t_d = Table(rows_d, colWidths=[1.0*inch, 2.3*inch, 0.7*inch, 0.6*inch, 2.8*inch])
+    t_d.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), c_slate),
+        ("GRID", (0, 0), (-1, -1), 0.4, c_border),
+        ("PADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(t_d)
+    story.append(Spacer(1, 12))
+
+    # Items faltantes
+    items_falt = dev_data.get("items_faltantes", [])
+    if items_falt or val_desc > 0:
+        story.append(Paragraph("2. ELEMENTOS NO DEVUELTOS / PENDIENTES DE DESCUENTO", st_bold))
+        story.append(Spacer(1, 4))
+        rows_f = [[Paragraph(h, st_th) for h in ["SKU", "Artículo", "Talla", "Cant.", "Valor Descuento"]]]
+        for it in items_falt:
+            rows_f.append([
+                Paragraph(limpiar_texto_pdf(it.get("sku", "")), st_cell),
+                Paragraph(limpiar_texto_pdf(it.get("prenda", "")), st_cell),
+                Paragraph(limpiar_texto_pdf(it.get("talla", "")), st_cell),
+                Paragraph(str(it.get("cantidad", 0)), st_cell),
+                Paragraph(fmt_cop(it.get("valor_descuento", 0)), st_bold)
+            ])
+        rows_f.append([Paragraph("<b>TOTAL A DESCONTAR EN LIQUIDACIÓN / NÓMINA</b>", st_bold), "", "", "", Paragraph(f"<b>{fmt_cop(val_desc)}</b>", st_bold)])
+        t_f = Table(rows_f, colWidths=[1.0*inch, 2.8*inch, 0.7*inch, 0.6*inch, 2.3*inch])
+        t_f.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D90429")),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#FEE2E2")),
+            ("GRID", (0, 0), (-1, -1), 0.4, c_border),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story.append(t_f)
+        story.append(Spacer(1, 10))
+        story.append(Paragraph(
+            "Autorizo expresamente a SERGEM MENSAJERÍA S.A.S. a descontar de mi liquidación final o salarios el valor "
+            "correspondiente a la dotación y/o elementos de trabajo no devueltos detallados en el presente documento.",
+            st_cell
+        ))
+
+    if dev_data.get("observaciones"):
+        story.append(Spacer(1, 8))
+        story.append(Paragraph(f"<b>Observaciones:</b> {limpiar_texto_pdf(dev_data.get('observaciones'))}", st_cell))
+
+    story.append(Spacer(1, 38))
+    firmas = Table([
+        [Paragraph(f"______________________________<br/><b>{limpiar_texto_pdf(dev_data.get('nombre_colab', ''))}</b><br/>C.C. {limpiar_texto_pdf(dev_data.get('cedula', ''))}", st_cell),
+         Paragraph(f"______________________________<br/><b>Recibe Bodega / Contratación</b><br/>{limpiar_texto_pdf(dev_data.get('actor', ''))}", st_cell)]
+    ], colWidths=[3.7 * inch, 3.7 * inch])
+    firmas.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
+    story.append(firmas)
+
+    doc.build(story)
+    return buf.getvalue()
+
+def generar_informe_gerencial_excel(df_sku, df_kar, usuario_nombre):
+    wb = openpyxl.Workbook()
+    fill_dark = PatternFill("solid", fgColor="1E293B")
+    fill_red = PatternFill("solid", fgColor="D90429")
+    fill_kpi = PatternFill("solid", fgColor="FFF1F2")
+    fill_sub = PatternFill("solid", fgColor="F1F5F9")
+    font_title = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    font_th = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_norm = Font(name="Calibri", size=10, color="1E293B")
+    thin = Side(border_style="thin", color="CBD5E1")
+    border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    # Hoja 1: Resumen Gerencial
+    ws1 = wb.active
+    ws1.title = "Resumen_Gerencial"
+    ws1.merge_cells("A1:G1")
+    ws1["A1"] = "SERGEM MENSAJERÍA S.A.S. — INFORME GERENCIAL DE INVENTARIO DE DOTACIÓN"
+    ws1["A1"].font = font_title
+    ws1["A1"].fill = fill_dark
+    ws1["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws1.row_dimensions[1].height = 28
+
+    ws1.merge_cells("A2:G2")
+    ws1["A2"] = f"Generado: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Por: {usuario_nombre}"
+
+    val_total = float(df_sku["VALOR_STOCK_NUEVO"].sum()) if not df_sku.empty else 0
+    stk_nuevo = int(df_sku["STOCK_NUEVO"].sum()) if not df_sku.empty else 0
+    stk_recup = int(df_sku["STOCK_RECUPERADO"].sum()) if not df_sku.empty else 0
+    stk_cuar = int(df_sku["STOCK_CUARENTENA"].sum()) if not df_sku.empty else 0
+    stk_cus = int(df_sku["STOCK_EN_CUSTODIA"].sum()) if not df_sku.empty else 0
+    criticos = int(len(df_sku[df_sku["ORDEN_SEM"] <= 2])) if not df_sku.empty else 0
+
+    kpis = [
+        ("Valorización Stock Nuevo", val_total, "$#,##0"),
+        ("Unidades Nuevas", stk_nuevo, "#,##0"),
+        ("Unidades Recuperadas", stk_recup, "#,##0"),
+        ("En Cuarentena", stk_cuar, "#,##0"),
+        ("En Custodia / Tránsito", stk_cus, "#,##0"),
+        ("SKUs en Alerta ROP", criticos, "#,##0"),
+    ]
+    for ci, (lbl, val, numfmt) in enumerate(kpis, start=1):
+        c1 = ws1.cell(row=4, column=ci, value=lbl)
+        c1.font = font_th
+        c1.fill = fill_red if ci in (1, 6) else fill_dark
+        c1.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c1.border = border_all
+        c2 = ws1.cell(row=5, column=ci, value=val)
+        c2.font = Font(name="Calibri", size=13, bold=True, color="D90429" if ci in (1, 6) else "0F172A")
+        c2.fill = fill_kpi
+        c2.number_format = numfmt
+        c2.alignment = Alignment(horizontal="center", vertical="center")
+        c2.border = border_all
+    ws1.row_dimensions[4].height = 24
+    ws1.row_dimensions[5].height = 24
+
+    # Resumen por Categoría
+    ws1["A7"] = "VALORIZACIÓN Y EXISTENCIAS POR CATEGORÍA"
+    ws1["A7"].font = font_bold
+    headers_cat = ["Categoría", "SKUs", "Stock Nuevo", "Stock Recuperado", "Cuarentena", "En Custodia", "Valorización Nuevo"]
+    for ci, h in enumerate(headers_cat, start=1):
+        c = ws1.cell(row=8, column=ci, value=h)
+        c.font = font_th
+        c.fill = fill_dark
+        c.border = border_all
+        c.alignment = Alignment(horizontal="center")
+
+    if not df_sku.empty:
+        grp = df_sku.groupby("CATEGORIA", as_index=False).agg(
+            SKUS=("SKU", "count"),
+            NUEVO=("STOCK_NUEVO", "sum"),
+            RECUP=("STOCK_RECUPERADO", "sum"),
+            CUAR=("STOCK_CUARENTENA", "sum"),
+            CUS=("STOCK_EN_CUSTODIA", "sum"),
+            VAL=("VALOR_STOCK_NUEVO", "sum")
+        )
+        r_idx = 9
+        for _, r in grp.iterrows():
+            vals = [r["CATEGORIA"], int(r["SKUS"]), int(r["NUEVO"]), int(r["RECUP"]), int(r["CUAR"]), int(r["CUS"]), float(r["VAL"])]
+            for ci, v in enumerate(vals, start=1):
+                c = ws1.cell(row=r_idx, column=ci, value=v)
+                c.font = font_norm
+                c.border = border_all
+                if ci == 7:
+                    c.number_format = "$#,##0"
+                elif ci > 1:
+                    c.number_format = "#,##0"
+                    c.alignment = Alignment(horizontal="center")
+            r_idx += 1
+
+    for ci, w in enumerate([28, 12, 16, 18, 15, 16, 22], start=1):
+        ws1.column_dimensions[get_column_letter(ci)].width = w
+
+    # Hoja 2: Inventario Detallado
+    ws2 = wb.create_sheet("Inventario_SKU")
+    cols_inv = [
+        "ESTADO_STOCK", "SKU", "CATEGORIA", "PRENDA", "GENERO", "TALLA",
+        "STOCK_NUEVO", "STOCK_RECUPERADO", "STOCK_CUARENTENA", "STOCK_EN_CUSTODIA",
+        "COSTO_PROMEDIO", "VALOR_STOCK_NUEVO", "DEMANDA_MENSUAL_EST", "PUNTO_REORDEN", "SUGERIDO_PEDIR"
+    ]
+    for ci, col_n in enumerate(cols_inv, start=1):
+        c = ws2.cell(row=1, column=ci, value=col_n)
+        c.font = font_th
+        c.fill = fill_dark
+        c.border = border_all
+    ws2.freeze_panes = "A2"
+    for ri, (_, r) in enumerate(df_sku.iterrows(), start=2):
+        for ci, col_n in enumerate(cols_inv, start=1):
+            val = r.get(col_n, "")
+            if col_n == "ESTADO_STOCK":
+                val = html.unescape(limpiar_texto_pdf(val))
+            c = ws2.cell(row=ri, column=ci, value=val)
+            c.font = font_norm
+            c.border = border_all
+            if col_n in ("COSTO_PROMEDIO", "VALOR_STOCK_NUEVO"):
+                c.number_format = "$#,##0"
+    for ci in range(1, len(cols_inv) + 1):
+        ws2.column_dimensions[get_column_letter(ci)].width = 18
+
+    # Hoja 3: Alertas de Reorden
+    ws3 = wb.create_sheet("Alertas_Reorden")
+    df_al = df_sku[df_sku["SUGERIDO_PEDIR"] > 0].copy() if not df_sku.empty else pd.DataFrame()
+    cols_al = ["ESTADO_STOCK", "SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN", "STOCK_MAXIMO", "SUGERIDO_PEDIR", "ULTIMO_COSTO"]
+    for ci, col_n in enumerate(cols_al, start=1):
+        c = ws3.cell(row=1, column=ci, value=col_n)
+        c.font = font_th
+        c.fill = fill_red
+        c.border = border_all
+    for ri, (_, r) in enumerate(df_al.iterrows(), start=2):
+        for ci, col_n in enumerate(cols_al, start=1):
+            val = html.unescape(limpiar_texto_pdf(r.get(col_n, ""))) if col_n == "ESTADO_STOCK" else r.get(col_n, "")
+            c = ws3.cell(row=ri, column=ci, value=val)
+            c.font = font_norm
+            c.border = border_all
+    for ci in range(1, len(cols_al) + 1):
+        ws3.column_dimensions[get_column_letter(ci)].width = 17
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+def generar_informe_gerencial_pdf(df_sku, usuario_nombre):
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=0.45*inch, rightMargin=0.45*inch, topMargin=0.45*inch, bottomMargin=0.45*inch)
+    styles = getSampleStyleSheet()
+    c_slate = colors.HexColor("#1E293B")
+    c_red = colors.HexColor("#D90429")
+    c_border = colors.HexColor("#CBD5E1")
+    c_zebra = colors.HexColor("#F8FAFC")
+    st_cell = ParagraphStyle("GC", parent=styles["Normal"], fontName="Helvetica", fontSize=7.5, leading=9.5)
+    st_bold = ParagraphStyle("GB", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.5, leading=9.5)
+    st_th = ParagraphStyle("GTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.8, textColor=colors.white)
+    st_sec = ParagraphStyle("GSec", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10, spaceBefore=8, spaceAfter=4)
+
+    val_tot = float(df_sku["VALOR_STOCK_NUEVO"].sum()) if not df_sku.empty else 0
+    stk_n = int(df_sku["STOCK_NUEVO"].sum()) if not df_sku.empty else 0
+    stk_r = int(df_sku["STOCK_RECUPERADO"].sum()) if not df_sku.empty else 0
+    al_cnt = int(len(df_sku[df_sku["ORDEN_SEM"] <= 2])) if not df_sku.empty else 0
+
+    story = [
+        _pdf_header_sergem(
+            "INFORME EJECUTIVO DE INVENTARIO Y REORDEN DE DOTACIÓN",
+            f"SERGEM MENSAJERÍA S.A.S. | Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Por: {usuario_nombre}",
+            10.1
+        ),
+        Spacer(1, 10)
+    ]
+
+    kpi_tbl = Table([[
+        Paragraph(f"<b>VALORIZACIÓN NUEVO</b><br/>{fmt_cop(val_tot)}", st_bold),
+        Paragraph(f"<b>UNIDADES NUEVAS</b><br/>{stk_n:,}", st_bold),
+        Paragraph(f"<b>UNIDADES RECUPERADAS</b><br/>{stk_r:,}", st_bold),
+        Paragraph(f"<b>SKUs EN ALERTA ROP</b><br/>{al_cnt}", st_bold),
+    ]], colWidths=[2.525 * inch] * 4)
+    kpi_tbl.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.6, c_border),
+        ("INNERGRID", (0, 0), (-1, -1), 0.5, c_border),
+        ("BACKGROUND", (0, 0), (-1, -1), c_zebra),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("PADDING", (0, 0), (-1, -1), 8),
+    ]))
+    story.append(kpi_tbl)
+    story.append(Spacer(1, 8))
+
+    # Alertas ROP
+    story.append(Paragraph("SKUs EN ALERTA DE REORDEN / AGOTADOS (ACCIÓN DE COMPRA)", st_sec))
+    df_al = df_sku[df_sku["ORDEN_SEM"] <= 2].sort_values(by=["ORDEN_SEM", "SUGERIDO_PEDIR"], ascending=[True, False])
+    rows_al = [[Paragraph(h, st_th) for h in ["Estado", "SKU", "Prenda", "Género", "Talla", "Stock Nuevo", "Recup.", "Dem./Mes", "ROP", "Sugerido Pedir", "Inversión Est."]]]
+    for _, r in df_al.iterrows():
+        est_inv = r["SUGERIDO_PEDIR"] * (r["ULTIMO_COSTO"] if r["ULTIMO_COSTO"] > 0 else r["COSTO_PROMEDIO"])
+        rows_al.append([
+            Paragraph(limpiar_texto_pdf(r["ESTADO_STOCK"]), st_bold),
+            Paragraph(limpiar_texto_pdf(r["SKU"]), st_cell),
+            Paragraph(limpiar_texto_pdf(r["PRENDA"]), st_cell),
+            Paragraph(limpiar_texto_pdf(r["GENERO"]), st_cell),
+            Paragraph(limpiar_texto_pdf(r["TALLA"]), st_cell),
+            Paragraph(str(int(r["STOCK_NUEVO"])), st_bold),
+            Paragraph(str(int(r["STOCK_RECUPERADO"])), st_cell),
+            Paragraph(f"{r['DEMANDA_MENSUAL_EST']:.1f}", st_cell),
+            Paragraph(str(int(r["PUNTO_REORDEN"])), st_cell),
+            Paragraph(f"<b>{int(r['SUGERIDO_PEDIR'])}</b>", st_bold),
+            Paragraph(fmt_cop(est_inv), st_cell),
+        ])
+    t_al = Table(rows_al, colWidths=[1.1*inch, 0.85*inch, 1.55*inch, 0.7*inch, 0.55*inch, 0.75*inch, 0.6*inch, 0.7*inch, 0.55*inch, 0.9*inch, 1.85*inch], repeatRows=1)
+    t_al.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), c_red),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_zebra]),
+        ("GRID", (0, 0), (-1, -1), 0.35, c_border),
+        ("ALIGN", (4, 0), (-1, -1), "CENTER"),
+        ("PADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(t_al)
+    doc.build(story)
+    return buf.getvalue()
+
+def _hoy_str_py():
+    return date.today().strftime("%Y-%m-%d")
+
+# ==============================================================================
+# CARGA DE DATOS Y GESTIÓN DE SESIÓN
+# ==============================================================================
+try:
+    DB = cargar_datos_inventario()
+except Exception as e:
+    st.error(f"❌ No se pudo conectar con Google Sheets (Apps Script): {e}")
+    st.info("Verifica en Streamlit Secrets que `APPS_SCRIPT_INV_URL` apunte a la URL de la aplicación web desplegada.")
+    st.stop()
+
+df_sku = DB["skus"]
+df_kar = DB["kardex"]
+df_act = DB["actas"]
+df_com = DB["compras"]
+df_dev = DB["devoluciones"]
+df_req = DB["requisiciones"]
+df_cus = DB["custodia"]
+df_bod = DB["bodegas"]
+df_prv = DB["proveedores"]
+df_usr = DB["usuarios"]
+df_par = DB["parametros"]
+df_his = DB["historial"]
+
+PARAMS = {}
+if not df_par.empty and "CLAVE" in df_par.columns:
+    PARAMS = dict(zip(df_par["CLAVE"].astype(str), df_par["VALOR"].astype(str)))
+
+usuarios_activos = {}
+if not df_usr.empty and "USUARIO" in df_usr.columns:
+    u_act = df_usr[df_usr["ACTIVO"].astype(str).str.upper().isin(["SI", "SÍ", "TRUE", "1"])]
+    for _, r in u_act.iterrows():
+        uk = str(r["USUARIO"]).strip().lower()
+        usuarios_activos[uk] = {
+            "usuario": str(r["USUARIO"]).strip(),
+            "nombre": str(r["NOMBRE"]).strip(),
+            "rol": str(r["ROL"]).strip(),
+            "pin": str(r["PIN"]).strip(),
+            "sede": str(r.get("SEDE_ASIGNADA", "Nacional")).strip()
+        }
+if not usuarios_activos:
+    usuarios_activos = {"admin": {"usuario": "admin", "nombre": "Administrador SERGEM", "rol": "Administrador", "pin": "9999", "sede": "Nacional"}}
+
+# Inicializar variables de estado
+defaults_ss = {
+    "inv_user": None,
+    "kpi_filtro": "TODOS",
+    "carrito_entrega": [],
+    "ultima_acta_docx": None,
+    "carrito_compra": [],
+    "carrito_dev_ok": [],
+    "carrito_dev_falt": [],
+    "ultimo_paz_salvo_pdf": None,
+    "prefill_colab": {}
+}
+for k, v in defaults_ss.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+if st.session_state.inv_user is None and "session" in st.query_params:
+    u_rec = validar_token_sesion(st.query_params["session"], usuarios_activos)
+    if u_rec:
+        st.session_state.inv_user = u_rec
+
+# ==============================================================================
+# PANTALLA DE LOGIN CORPORATIVO
+# ==============================================================================
+if st.session_state.inv_user is None:
+    _, col_c, _ = st.columns([1, 1.15, 1])
+    with col_c:
+        st.write("")
+        st.write("")
+        if LOGO_PATH:
+            _, c_l, _ = st.columns([1, 2, 1])
+            with c_l:
+                st.image(LOGO_PATH, use_container_width=True)
+        st.markdown("""
+        <div style="text-align:center; margin-bottom:16px;">
+            <h3 style="margin:0; color:#0F172A;">Control de Inventario de Dotación</h3>
+            <p style="color:#64748B; font-size:0.9rem;">SERGEM Mensajería S.A.S. · Acceso Corporativo</p>
+        </div>
+        """, unsafe_allow_html=True)
+        with st.form("login_inv_form"):
+            u_in = st.text_input("Usuario", placeholder="Ej: juan.camilo / don.jose / admin").strip().lower()
+            p_in = st.text_input("PIN / Contraseña", type="password", placeholder="••••")
+            if st.form_submit_button("Ingresar al Sistema", type="primary", use_container_width=True):
+                if u_in in usuarios_activos and str(p_in).strip() == str(usuarios_activos[u_in]["pin"]).strip():
+                    st.session_state.inv_user = usuarios_activos[u_in]
+                    st.query_params["session"] = generar_token_sesion(u_in, usuarios_activos[u_in]["pin"])
+                    st.rerun()
+                else:
+                    st.error("❌ Usuario o PIN incorrectos, o cuenta inactiva.")
+        st.stop()
+
+# ==============================================================================
+# BARRA LATERAL Y CABECERA INSTITUCIONAL
+# ==============================================================================
+user = st.session_state.inv_user
+rol = user["rol"]
+permisos = obtener_permisos_rol(rol)
+
+with st.sidebar:
+    if LOGO_PATH:
+        st.image(LOGO_PATH, use_container_width=True)
+    st.divider()
+    st.markdown(f"""
+    <div style="background:#F8FAFC; padding:12px; border-radius:8px; border:1px solid #E2E8F0; margin-bottom:12px;">
+        <div style="font-size:0.72rem; color:#64748B; font-weight:700; text-transform:uppercase;">Sesión Activa</div>
+        <div style="font-size:1.02rem; font-weight:700; color:#0F172A; margin-top:2px;">{user['nombre']}</div>
+        <div style="display:inline-block; background:#FEE2E2; color:#D90429; font-size:0.76rem; font-weight:700; padding:2px 8px; border-radius:12px; margin-top:6px;">
+            {user['rol']}
+        </div>
+        <div style="font-size:0.74rem; color:#64748B; margin-top:6px;">Sede: <b>{user['sede']}</b></div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if st.button("🔄 Sincronizar Base de Datos", use_container_width=True):
+        with st.spinner("⏳ Actualizando saldos desde Google Sheets..."):
+            limpiar_cache()
+        st.rerun()
+    if st.button("🚪 Cerrar Sesión", use_container_width=True):
+        for k in list(st.session_state.keys()):
+            del st.session_state[k]
+        if "session" in st.query_params:
+            del st.query_params["session"]
+        st.rerun()
+
+    st.divider()
+    st.caption("🚦 **Semáforo de Stock (ROP):**")
+    st.caption("🔴 Agotado (Stock = 0)")
+    st.caption("🟠 Pedir Ya (<= Punto Reorden)")
+    st.caption("🟡 Stock Bajo (Cerca de ROP)")
+    st.caption("🟢 Óptimo")
+    st.caption("🔵 Excedente / Baja Rotación")
+
+col_hl, col_ht = st.columns([1.15, 4.85])
+with col_hl:
+    if LOGO_PATH:
+        st.image(LOGO_PATH, use_container_width=True)
+with col_ht:
+    st.markdown(f"""
+    <div class="sergem-header">
+        <h1>Sistema de Control de Inventario de Dotación</h1>
+        <p>Bienvenido(a), <b>{user['nombre']}</b> · Perfil: <b>{rol}</b> · Periodo activo: <b>{PARAMS.get('PERIODO_DOTACION_ACTUAL', 'III PERIODO DOTACIÓN 2026')}</b></p>
+    </div>
+    """, unsafe_allow_html=True)
+
+# ==============================================================================
+# INDICADORES SUPERIORES CLICABLES (KPIs)
+# ==============================================================================
+val_total_inv = float(df_sku["VALOR_STOCK_NUEVO"].sum()) if not df_sku.empty else 0
+und_nuevas = int(df_sku["STOCK_NUEVO"].sum()) if not df_sku.empty else 0
+und_recup = int(df_sku["STOCK_RECUPERADO"].sum()) if not df_sku.empty else 0
+und_cuar = int(df_sku["STOCK_CUARENTENA"].sum()) if not df_sku.empty else 0
+und_cust = int(df_sku["STOCK_EN_CUSTODIA"].sum()) if not df_sku.empty else 0
+n_criticos = int(len(df_sku[df_sku["ORDEN_SEM"] <= 2])) if not df_sku.empty else 0
+n_huesos = int(len(df_sku[df_sku["ORDEN_SEM"] == 5])) if not df_sku.empty else 0
+req_pend = int(len(df_req[df_req["ESTADO"] == "PENDIENTE APROBACION"])) if (not df_req.empty and "ESTADO" in df_req.columns) else 0
+
+k1, k2, k3, k4 = st.columns(4)
+f_act = st.session_state.kpi_filtro
+
+with k1:
+    cls = "active-kpi" if f_act == "TODOS" else ""
+    st.markdown(f"""<div class="kpi-card emerald {cls}"><div class="kpi-title">💰 Valorización Stock Nuevo</div><div class="kpi-value">{fmt_cop(val_total_inv)}</div><div class="kpi-sub">{und_nuevas:,} und nuevas · {und_recup:,} recuperadas</div></div>""", unsafe_allow_html=True)
+    if st.button("🔄 Ver Todo el Inventario", key="kpi_all", use_container_width=True):
+        st.session_state.kpi_filtro = "TODOS"
+        st.rerun()
+
+with k2:
+    cls = "active-kpi" if f_act == "CRITICOS" else ""
+    st.markdown(f"""<div class="kpi-card {cls}"><div class="kpi-title">🚨 Alertas de Reorden (ROP)</div><div class="kpi-value">{n_criticos}</div><div class="kpi-sub">SKUs agotados o en punto de pedido</div></div>""", unsafe_allow_html=True)
+    if st.button("🔎 Filtrar Críticos / ROP", key="kpi_crit", use_container_width=True):
+        st.session_state.kpi_filtro = "CRITICOS"
+        st.rerun()
+
+with k3:
+    cls = "active-kpi" if f_act == "TRANSITO" else ""
+    st.markdown(f"""<div class="kpi-card amber {cls}"><div class="kpi-title">🧥 Cuarentena y Custodia</div><div class="kpi-value">{und_cuar + und_cust}</div><div class="kpi-sub">{und_cuar} en lavandería · {und_cust} en custodia</div></div>""", unsafe_allow_html=True)
+    if st.button("🔎 Ver Cuarentena / Custodia", key="kpi_tran", use_container_width=True):
+        st.session_state.kpi_filtro = "TRANSITO"
+        st.rerun()
+
+with k4:
+    cls = "active-kpi" if f_act == "HUESOS" else ""
+    st.markdown(f"""<div class="kpi-card blue {cls}"><div class="kpi-title">🧊 Excedentes / Req. Pendientes</div><div class="kpi-value">{n_huesos} <span style="font-size:0.9rem;color:#64748B;">/ {req_pend} req</span></div><div class="kpi-sub">Tallas sobrestockeadas · Req. por aprobar</div></div>""", unsafe_allow_html=True)
+    if st.button("🔎 Filtrar Excedentes", key="kpi_hue", use_container_width=True):
+        st.session_state.kpi_filtro = "HUESOS"
+        st.rerun()
+
+st.markdown(f"""
+<div class="stock-bar">
+    <div style="font-size:0.8rem; font-weight:700; color:#475569; text-transform:uppercase;">📦 Resumen Físico Global:</div>
+    <div style="display:flex; flex-wrap:wrap; gap:8px;">
+        <div class="stock-chip">Nuevas <span class="stock-badge emerald">{und_nuevas:,}</span></div>
+        <div class="stock-chip">Recuperadas Aptas <span class="stock-badge dark">{und_recup:,}</span></div>
+        <div class="stock-chip">Cuarentena <span class="stock-badge amber">{und_cuar:,}</span></div>
+        <div class="stock-chip">En Custodia/Sedes <span class="stock-badge">{und_cust:,}</span></div>
+        <div class="stock-chip">Actas Emitidas <span class="stock-badge dark">{len(df_act):,}</span></div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
+# ==============================================================================
+# PESTAÑA 1: TABLERO GERENCIAL Y EXISTENCIAS
+# ==============================================================================
+def render_tab_tablero():
+    st.subheader("📊 Tablero General de Existencias, Valorización y Punto de Reorden")
+    if df_sku.empty:
+        st.warning("La hoja Maestra_SKU está vacía. Ejecuta `inicializarSistemaDotacion()` en Apps Script.")
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    f_cat = c1.multiselect("Categoría", sorted(df_sku["CATEGORIA"].astype(str).unique()), key="tb_cat")
+    f_gen = c2.multiselect("Género", sorted(df_sku["GENERO"].astype(str).unique()), key="tb_gen")
+    f_sem = c3.multiselect("Semáforo Stock", sorted(df_sku["ESTADO_STOCK"].astype(str).unique()), key="tb_sem")
+    f_txt = c4.text_input("Buscar SKU, prenda o talla", placeholder="Ej: CAM-H, BOTAS, 40...", key="tb_txt")
+
+    df_v = df_sku.copy()
+    if f_cat:
+        df_v = df_v[df_v["CATEGORIA"].isin(f_cat)]
+    if f_gen:
+        df_v = df_v[df_v["GENERO"].isin(f_gen)]
+    if f_sem:
+        df_v = df_v[df_v["ESTADO_STOCK"].isin(f_sem)]
+    if f_txt.strip():
+        q = f_txt.strip()
+        df_v = df_v[
+            df_v["SKU"].astype(str).str.contains(q, case=False, na=False) |
+            df_v["PRENDA"].astype(str).str.contains(q, case=False, na=False) |
+            df_v["TALLA"].astype(str).str.contains(q, case=False, na=False)
+        ]
+
+    if st.session_state.kpi_filtro == "CRITICOS":
+        df_v = df_v[df_v["ORDEN_SEM"] <= 2]
+        st.info("🚨 **Filtro activo:** Mostrando únicamente SKUs Agotados o en Punto de Reorden (ROP).")
+    elif st.session_state.kpi_filtro == "TRANSITO":
+        df_v = df_v[(df_v["STOCK_CUARENTENA"] > 0) | (df_v["STOCK_EN_CUSTODIA"] > 0)]
+        st.info("🧥 **Filtro activo:** Mostrando SKUs con unidades en Cuarentena o Custodia Temporal.")
+    elif st.session_state.kpi_filtro == "HUESOS":
+        df_v = df_v[df_v["ORDEN_SEM"] == 5]
+        st.info("🧊 **Filtro activo:** Mostrando tallas con excedente / baja rotación.")
+
+    df_v = df_v.sort_values(by=["ORDEN_SEM", "CATEGORIA", "PRENDA", "SKU"])
+
+    cols_ver = [
+        "ESTADO_STOCK", "SKU", "PRENDA", "GENERO", "TALLA",
+        "STOCK_NUEVO", "STOCK_RECUPERADO", "STOCK_CUARENTENA", "STOCK_EN_CUSTODIA",
+        "PUNTO_REORDEN", "SUGERIDO_PEDIR", "COSTO_PROMEDIO", "VALOR_STOCK_NUEVO"
+    ]
+    st.dataframe(
+        df_v[cols_ver],
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "ESTADO_STOCK": st.column_config.TextColumn("Semáforo", width="medium"),
+            "STOCK_NUEVO": st.column_config.NumberColumn("Nuevo"),
+            "STOCK_RECUPERADO": st.column_config.NumberColumn("Recup."),
+            "STOCK_CUARENTENA": st.column_config.NumberColumn("Cuarent."),
+            "STOCK_EN_CUSTODIA": st.column_config.NumberColumn("Custodia"),
+            "PUNTO_REORDEN": st.column_config.NumberColumn("ROP"),
+            "SUGERIDO_PEDIR": st.column_config.NumberColumn("Sug. Pedir"),
+            "COSTO_PROMEDIO": st.column_config.NumberColumn("CPP ($)", format="$%d"),
+            "VALOR_STOCK_NUEVO": st.column_config.NumberColumn("Valor Nuevo ($)", format="$%d"),
+        }
+    )
+
+    # Exportación gerencial
+    ce1, ce2 = st.columns(2)
+    with ce1:
+        if OPENPYXL_OK:
+            xlsx_data = generar_informe_gerencial_excel(df_sku, df_kar, user["nombre"])
+            st.download_button(
+                "📗 Exportar Informe Gerencial a Excel (.XLSX)",
+                data=xlsx_data,
+                file_name=f"INVENTARIO_DOTACION_SERGEM_{date.today().strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True
+            )
+    with ce2:
+        if REPORTLAB_OK:
+            pdf_data = generar_informe_gerencial_pdf(df_sku, user["nombre"])
+            st.download_button(
+                "📕 Exportar Reporte de Alertas y Valorización (.PDF)",
+                data=pdf_data,
+                file_name=f"REPORTE_GERENCIAL_DOTACION_{date.today().strftime('%Y%m%d')}.pdf",
+                mime="application/pdf",
+                use_container_width=True
+            )
+
+    st.divider()
+    g1, g2 = st.columns(2, gap="large")
+    with g1:
+        st.markdown("#### 📦 Existencias por Categoría (Nuevo vs. Recuperado)")
+        grp_c = df_sku.groupby("CATEGORIA")[["STOCK_NUEVO", "STOCK_RECUPERADO"]].sum()
+        st.bar_chart(grp_c)
+    with g2:
+        st.markdown("#### 🚨 Top 10 SKUs con Mayor Déficit (Sugerido a Pedir)")
+        df_top_def = df_sku[df_sku["SUGERIDO_PEDIR"] > 0].sort_values(by="SUGERIDO_PEDIR", ascending=False).head(10)
+        if not df_top_def.empty:
+            st.bar_chart(df_top_def.set_index("SKU")["SUGERIDO_PEDIR"])
+        else:
+            st.success("🎉 ¡Sin déficit crítico! Todos los SKUs están por encima de su punto de reorden.")
+
+# ==============================================================================
+# PESTAÑA 2: ENTREGAS DE DOTACIÓN Y GENERACIÓN DE ACTA (.DOCX)
+# ==============================================================================
+def render_tab_entregas():
+    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta (05_CARTA_ENTREGA_DOTACION.docx)")
+    st.caption("Descuenta automáticamente del inventario y genera el acta oficial de SERGEM con consecutivo único para reemplazar la del kit de contratación.")
+
+    # Puente opcional con Portal de Requerimientos (app_v18.py)
+    url_bridge = get_req_bridge_url()
+    if url_bridge:
+        with st.expander("🔗 Importar Colaborador y Tallas desde Portal de Requerimientos (sin doble digitación)", expanded=False):
+            df_bridge = cargar_puente_contratacion()
+            if df_bridge.empty:
+                st.info("No hay candidatos pendientes en Contratación o contratados recientes en el portal de requerimientos.")
+            else:
+                cb1, cb2 = st.columns([2.5, 1])
+                idx_sel = cb1.selectbox(
+                    "Seleccione candidato aprobado/contratado:",
+                    options=list(range(len(df_bridge))),
+                    format_func=lambda i: f"{df_bridge.loc[i, 'NOMBRE_CANDIDATO']} | CC: {df_bridge.loc[i, 'CEDULA']} | {df_bridge.loc[i, 'CIUDAD']} — {df_bridge.loc[i, 'CLIENTE']}",
+                    key="sel_bridge_cand"
+                )
+                cb2.write("")
+                cb2.write("")
+                if cb2.button("⬇️ Cargar Datos y Tallas", type="primary", use_container_width=True):
+                    r_b = df_bridge.loc[idx_sel]
+                    st.session_state.prefill_colab = {
+                        "nombre": str(r_b.get("NOMBRE_CANDIDATO", "")).strip().upper(),
+                        "cedula": str(r_b.get("CEDULA", "")).strip(),
+                        "cargo": str(r_b.get("CARGO", "")).strip(),
+                        "ciudad": str(r_b.get("CIUDAD", "")).strip(),
+                        "cliente": str(r_b.get("CLIENTE", "")).strip(),
+                        "fecha_ingreso": str(r_b.get("FECHA_INGRESO", _hoy_str_py())).strip()[:10],
+                        "t_cam": str(r_b.get("TALLA_CAMISA", "")).strip().upper(),
+                        "t_pan": str(r_b.get("TALLA_PANTALON", "")).strip().upper(),
+                        "t_bot": str(r_b.get("TALLA_BOTAS", "")).strip().upper(),
+                    }
+                    # Sugerir prendas automáticamente en el carrito si coinciden con SKUs activos
+                    carrito_auto = []
+                    sugerencias = [
+                        (f"CAM-H-{st.session_state.prefill_colab['t_cam']}", 2),
+                        (f"PAN-H-{st.session_state.prefill_colab['t_pan']}", 2),
+                        (f"BOT-H-{st.session_state.prefill_colab['t_bot']}", 1),
+                    ]
+                    for sku_try, qty_try in sugerencias:
+                        match = df_sku[df_sku["SKU"] == sku_try]
+                        if not match.empty:
+                            m0 = match.iloc[0]
+                            carrito_auto.append({
+                                "sku": sku_try, "prenda": m0["PRENDA"], "genero": m0["GENERO"],
+                                "talla": m0["TALLA"], "estado_prenda": "NUEVO", "cantidad": qty_try,
+                                "costo_unit": float(m0["COSTO_PROMEDIO"])
+                            })
+                    if carrito_auto:
+                        st.session_state.carrito_entrega = carrito_auto
+                    st.toast("✅ Datos del colaborador cargados desde Contratación.", icon="🔗")
+                    st.rerun()
+
+    pf = st.session_state.prefill_colab
+
+    col_izq, col_der = st.columns([1.25, 1.35], gap="large")
+
+    with col_izq:
+        st.markdown("#### 1️⃣ Datos del Colaborador y Encabezado del Acta")
+        e1, e2 = st.columns(2)
+        nom_col = e1.text_input("Nombre Completo del Colaborador *", value=pf.get("nombre", ""), key="ent_nom").strip().upper()
+        ced_col = e2.text_input("Cédula (C.C.) *", value=pf.get("cedula", ""), key="ent_ced").strip()
+
+        e3, e4 = st.columns(2)
+        cargo_col = e3.text_input("Cargo", value=pf.get("cargo", "MENSAJERO"), key="ent_car").strip().upper()
+        area_col = e4.selectbox("Área (aparece en el Acta)", AREAS_EMPRESA, key="ent_area")
+
+        e5, e6 = st.columns(2)
+        ciudad_col = e5.text_input("Ciudad / Sede", value=pf.get("ciudad", "CALI"), key="ent_ciu").strip().upper()
+        cenco_col = e6.text_input("Cliente / Centro de Costo (CENCO)", value=pf.get("cliente", "OPERACIÓN GENERAL"), key="ent_cenco").strip().upper()
+
+        e7, e8 = st.columns(2)
+        motivo_ent = e7.selectbox("Motivo de Entrega", MOTIVOS_ENTREGA, key="ent_mot")
+        periodo_ent = e8.text_input("Periodo de Dotación (Encabezado Acta)", value=PARAMS.get("PERIODO_DOTACION_ACTUAL", "III PERIODO DOTACIÓN 2026"), key="ent_per").strip().upper()
+
+        e9, e10, e11 = st.columns(3)
+        f_ing_def = pd.to_datetime(pf.get("fecha_ingreso"), errors="coerce")
+        f_ing = e9.date_input("Fecha de Ingreso", value=f_ing_def.date() if not pd.isna(f_ing_def) else date.today(), key="ent_fing")
+        f_ent = e10.date_input("Fecha de Entrega", value=date.today(), key="ent_fent")
+        resp_ent = e11.text_input("Responsable (Acta)", value=PARAMS.get("RESPONSABLE_DEFAULT", user["nombre"].upper()), key="ent_resp").strip().upper()
+
+        obs_ent = st.text_input("Observaciones internas (opcional)", placeholder="Ej: Entrega por ingreso en Éxito La Flora...", key="ent_obs")
+
+    with col_der:
+        st.markdown("#### 2️⃣ Seleccionar Prendas a Descontar del Stock")
+        skus_activos = df_sku[df_sku["ACTIVO"].astype(str).str.upper() == "SI"].copy()
+        skus_activos["LABEL"] = skus_activos.apply(
+            lambda r: f"{r['SKU']} | {r['PRENDA']} ({r['GENERO']}) Talla {r['TALLA']} — Nuevo: {int(r['STOCK_NUEVO'])} | Recup: {int(r['STOCK_RECUPERADO'])}",
+            axis=1
+        )
+        sku_sel = st.selectbox(
+            "Buscar prenda y talla:",
+            options=skus_activos["SKU"].tolist(),
+            format_func=lambda s: skus_activos.loc[skus_activos["SKU"] == s, "LABEL"].values[0],
+            key="ent_sku_sel"
+        )
+        row_s = skus_activos[skus_activos["SKU"] == sku_sel].iloc[0]
+
+        a1, a2, a3 = st.columns([1.2, 0.8, 1.0])
+        cond_sel = a1.selectbox("Condición", ["NUEVO", "RECUPERADO"], key="ent_cond")
+        disp_real = int(row_s["STOCK_NUEVO"]) if cond_sel == "NUEVO" else int(row_s["STOCK_RECUPERADO"])
+        qty_sel = a2.number_input("Cantidad", min_value=1, max_value=50, value=1, key="ent_qty")
+        a3.write("")
+        a3.write("")
+        if a3.button("➕ Agregar al Acta", use_container_width=True, key="btn_add_ent"):
+            if PARAMS.get("BLOQUEAR_STOCK_NEGATIVO", "SI").upper() == "SI" and qty_sel > disp_real:
+                st.error(f"❌ Stock insuficiente en {cond_sel}. Disponible actual: {disp_real}.")
+            else:
+                # Si ya existe mismo SKU y condición, sumar cantidad
+                encontrado = False
+                for it in st.session_state.carrito_entrega:
+                    if it["sku"] == sku_sel and it["estado_prenda"] == cond_sel:
+                        it["cantidad"] += int(qty_sel)
+                        encontrado = True
+                        break
+                if not encontrado:
+                    st.session_state.carrito_entrega.append({
+                        "sku": sku_sel,
+                        "prenda": row_s["PRENDA"],
+                        "genero": row_s["GENERO"],
+                        "talla": row_s["TALLA"],
+                        "estado_prenda": cond_sel,
+                        "cantidad": int(qty_sel),
+                        "costo_unit": 0.0 if cond_sel == "RECUPERADO" else float(row_s["COSTO_PROMEDIO"])
+                    })
+                st.rerun()
+
+        st.markdown("**🛒 Prendas incluidas en esta Acta de Entrega:**")
+        if not st.session_state.carrito_entrega:
+            st.info("Agrega las prendas que vas a entregar (ej. 2 Camisas, 2 Pantalones, 1 par de Botas).")
+        else:
+            tot_p = 0
+            tot_c = 0.0
+            for idx_i, it in enumerate(st.session_state.carrito_entrega):
+                sub_c = it["cantidad"] * it["costo_unit"]
+                tot_p += it["cantidad"]
+                tot_c += sub_c
+                # Validar stock en vivo por si vino de prefill
+                m_live = df_sku[df_sku["SKU"] == it["sku"]]
+                stk_live = int(m_live.iloc[0]["STOCK_NUEVO"] if it["estado_prenda"] == "NUEVO" else m_live.iloc[0]["STOCK_RECUPERADO"]) if not m_live.empty else 0
+                alerta_stk = f" ⚠️ (Solo hay {stk_live})" if stk_live < it["cantidad"] else ""
+
+                ci1, ci2 = st.columns([4.2, 0.8])
+                ci1.markdown(
+                    f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) **Talla {it['talla']}** `{it['estado_prenda']}` · {fmt_cop(sub_c)}{alerta_stk}"
+                )
+                if ci2.button("🗑️", key=f"del_ent_{idx_i}"):
+                    st.session_state.carrito_entrega.pop(idx_i)
+                    st.rerun()
+
+            st.markdown(f"**Total prendas:** `{tot_p}` &nbsp;|&nbsp; **Costo total imputado a {cenco_col or 'GENERAL'}:** `{fmt_cop(tot_c)}`")
+
+            b1, b2 = st.columns([2.2, 1])
+            if b1.button("✅ Descontar Inventario y Generar Acta (.DOCX)", type="primary", use_container_width=True, key="btn_exec_entrega"):
+                if not nom_col or not ced_col:
+                    st.error("El Nombre y la Cédula del colaborador son obligatorios.")
+                else:
+                    try:
+                        res = enviar_post_inv({
+                            "action": "registrar_entrega_acta",
+                            "actor": user["nombre"],
+                            "fecha_entrega": f_ent.strftime("%Y-%m-%d"),
+                            "fecha_ingreso": f_ing.strftime("%Y-%m-%d"),
+                            "cedula": ced_col,
+                            "nombre_colab": nom_col,
+                            "cargo": cargo_col,
+                            "area": area_col,
+                            "ciudad": ciudad_col,
+                            "cliente_cenco": cenco_col,
+                            "motivo_entrega": motivo_ent,
+                            "periodo_dotacion": periodo_ent,
+                            "responsable": resp_ent,
+                            "observaciones": obs_ent.strip(),
+                            "items": st.session_state.carrito_entrega
+                        }, "⏳ Descontando inventario y generando consecutivo de acta...")
+
+                        id_acta_ok = res["id_acta"]
+                        docx_bytes = generar_carta_dotacion_docx({
+                            "id_acta": id_acta_ok,
+                            "nombre_colab": nom_col,
+                            "cedula": ced_col,
+                            "area": area_col,
+                            "responsable": resp_ent,
+                            "periodo_dotacion": periodo_ent,
+                            "fecha_ingreso": f_ing,
+                            "fecha_entrega": f_ent
+                        }, st.session_state.carrito_entrega)
+
+                        st.session_state.ultima_acta_docx = {
+                            "id_acta": id_acta_ok,
+                            "nombre": nom_col,
+                            "cedula": ced_col,
+                            "bytes": docx_bytes,
+                            "filename": f"CARTA_ENTREGA_DOTACION_{ced_col}_{id_acta_ok}.docx"
+                        }
+                        st.session_state.carrito_entrega = []
+                        st.session_state.prefill_colab = {}
+                        limpiar_cache()
+                        st.success(f"🎉 ¡Entrega registrada con éxito! Acta **{id_acta_ok}** generada y stock descontado.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ No se pudo completar la entrega: {e}")
+
+            if b2.button("🧹 Vaciar Lista", use_container_width=True, key="btn_clr_ent"):
+                st.session_state.carrito_entrega = []
+                st.rerun()
+
+    # Botón de descarga inmediata del última acta generada
+    if st.session_state.ultima_acta_docx:
+        ua = st.session_state.ultima_acta_docx
+        st.success(f"📄 **Acta lista para imprimir o anexar al expediente de {ua['nombre']}** (`{ua['id_acta']}`):")
+        st.download_button(
+            label=f"⬇️ Descargar {ua['filename']}",
+            data=ua["bytes"],
+            file_name=ua["filename"],
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            type="primary",
+            use_container_width=True,
+            key="dl_last_acta"
+        )
+
+    st.divider()
+    st.markdown("#### 🗂️ Historial de Actas de Entrega y Re-impresión")
+    if df_act.empty:
+        st.info("Aún no se han emitido actas desde el sistema.")
+    else:
+        busq_a = st.text_input("Buscar por Cédula, Nombre o ID de Acta:", placeholder="Ej: 1143928... o ACT-2026...", key="busq_actas").strip()
+        df_av = df_act.iloc[::-1].copy()
+        if busq_a:
+            df_av = df_av[
+                df_av["ID_ACTA"].astype(str).str.contains(busq_a, case=False, na=False) |
+                df_av["CEDULA"].astype(str).str.contains(busq_a, case=False, na=False) |
+                df_av["NOMBRE_COLAB"].astype(str).str.contains(busq_a, case=False, na=False)
+            ]
+        cols_act_v = [c for c in ["ID_ACTA", "FECHA_ENTREGA", "CEDULA", "NOMBRE_COLAB", "CIUDAD", "CLIENTE_CENCO", "MOTIVO_ENTREGA", "TOTAL_PRENDAS", "COSTO_TOTAL", "RESPONSABLE"] if c in df_av.columns]
+        st.dataframe(df_av[cols_act_v], use_container_width=True, hide_index=True)
+
+        if not df_av.empty:
+            r1, r2 = st.columns([2.2, 1])
+            acta_reimp = r1.selectbox(
+                "Re-descargar copia oficial (.DOCX) de un acta emitida:",
+                options=df_av["ID_ACTA"].tolist(),
+                format_func=lambda x: f"{x} — {df_av.loc[df_av['ID_ACTA']==x, 'NOMBRE_COLAB'].values[0]} (CC: {df_av.loc[df_av['ID_ACTA']==x, 'CEDULA'].values[0]})",
+                key="sel_reimp_acta"
+            )
+            fila_re = df_av[df_av["ID_ACTA"] == acta_reimp].iloc[0]
+            try:
+                items_re = json.loads(fila_re.get("DETALLE_JSON", "[]") or "[]")
+                bytes_re = generar_carta_dotacion_docx({
+                    "id_acta": fila_re.get("ID_ACTA", ""),
+                    "nombre_colab": fila_re.get("NOMBRE_COLAB", ""),
+                    "cedula": fila_re.get("CEDULA", ""),
+                    "area": fila_re.get("AREA", "OPERATIVA"),
+                    "responsable": fila_re.get("RESPONSABLE", "CAMILO BERRIO"),
+                    "periodo_dotacion": fila_re.get("PERIODO_DOTACION", ""),
+                    "fecha_ingreso": fila_re.get("FECHA_INGRESO", date.today()),
+                    "fecha_entrega": fila_re.get("FECHA_ENTREGA", date.today())
+                }, items_re)
+                r2.write("")
+                r2.write("")
+                r2.download_button(
+                    "⬇️ Re-descargar Acta (.DOCX)",
+                    data=bytes_re,
+                    file_name=f"CARTA_ENTREGA_DOTACION_{fila_re.get('CEDULA','')}_{acta_reimp}.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                    key="btn_dl_reimp"
+                )
+            except Exception as e:
+                r2.warning(f"No se pudo regenerar: {e}")
+
+# ==============================================================================
+# PESTAÑA 3: INGRESOS DE MERCANCÍA Y FACTURAS DE PROVEEDORES
+# ==============================================================================
+def render_tab_compras():
+    st.subheader("🚚 Ingreso de Mercancía por Factura / Remisión de Proveedor")
+    st.caption("Actualiza existencias, recalcula automáticamente el Costo Promedio Ponderado (CPP), cruza contra Requisiciones y respalda la factura en Google Drive.")
+
+    col_c1, col_c2 = st.columns([1.2, 1.4], gap="large")
+    with col_c1:
+        st.markdown("#### 1️⃣ Datos de la Factura / Remisión")
+        prov_lista = df_prv["RAZON_SOCIAL"].tolist() if (not df_prv.empty and "RAZON_SOCIAL" in df_prv.columns) else ["PROVEEDOR GENERAL"]
+        prov_sel = st.selectbox("Proveedor *", prov_lista + ["Otro (escribir abajo)"], key="com_prov")
+        nit_def = ""
+        if prov_sel == "Otro (escribir abajo)":
+            prov_final = st.text_input("Nombre del Proveedor *", key="com_prov_otro").strip().upper()
+            nit_final = st.text_input("NIT del Proveedor", key="com_nit_otro").strip()
+        else:
+            prov_final = prov_sel
+            if not df_prv.empty and "NIT" in df_prv.columns:
+                m_p = df_prv[df_prv["RAZON_SOCIAL"] == prov_sel]
+                nit_def = str(m_p.iloc[0]["NIT"]) if not m_p.empty else ""
+            nit_final = st.text_input("NIT del Proveedor", value=nit_def, key="com_nit_sel").strip()
+
+        d1, d2 = st.columns(2)
+        tipo_doc = d1.selectbox("Tipo de Documento", ["Factura Electrónica", "Remisión de Proveedor", "Cuenta de Cobro", "Otro"], key="com_tdoc")
+        num_fac = d2.text_input("Número de Factura / Remisión *", placeholder="Ej: FE-4582", key="com_nfac").strip().upper()
+
+        d3, d4 = st.columns(2)
+        f_rec = d3.date_input("Fecha de Recepción", value=date.today(), key="com_frec")
+        reqs_ab = ["(Sin requisición asociada)"]
+        if not df_req.empty and "ESTADO" in df_req.columns:
+            ra = df_req[df_req["ESTADO"].isin(["APROBADA", "RECIBIDA PARCIAL", "PENDIENTE APROBACION"])]
+            reqs_ab += ra["ID_REQ_COMPRA"].tolist()
+        req_asoc = d4.selectbox("Asociar a Requisición (opcional)", reqs_ab, key="com_req_asoc")
+
+        iva_pct = st.selectbox("IVA aplicado a la factura", [19, 0, 5], format_func=lambda x: f"{x}% IVA", key="com_iva")
+        soporte_up = st.file_uploader("📎 Adjuntar PDF o Foto de Factura/Remisión (se guarda en Drive)", type=["pdf", "jpg", "jpeg", "png"], key="com_file")
+        obs_com = st.text_input("Observaciones de recepción", placeholder="Ej: Llegó pedido parcial, faltan botas talla 40...", key="com_obs")
+
+    with col_c2:
+        st.markdown("#### 2️⃣ Detalle de Prendas Recibidas y Costos")
+        skus_all = df_sku.copy()
+        skus_all["LABEL"] = skus_all.apply(lambda r: f"{r['SKU']} | {r['PRENDA']} ({r['GENERO']}) Talla {r['TALLA']} · CPP: {fmt_cop(r['COSTO_PROMEDIO'])}", axis=1)
+        sku_c = st.selectbox("Prenda recibida:", skus_all["SKU"].tolist(), format_func=lambda s: skus_all.loc[skus_all["SKU"]==s, "LABEL"].values[0], key="com_sku_sel")
+        r_sc = skus_all[skus_all["SKU"] == sku_c].iloc[0]
+        ult_c = float(r_sc["ULTIMO_COSTO"] if r_sc["ULTIMO_COSTO"] > 0 else r_sc["COSTO_PROMEDIO"])
+
+        p1, p2, p3 = st.columns([0.9, 1.2, 0.9])
+        qty_c = p1.number_input("Cantidad *", min_value=1, max_value=2000, value=10, key="com_qty")
+        cost_c = p2.number_input("Costo Unit. Sin IVA ($) *", min_value=0, max_value=5000000, value=int(ult_c), step=1000, key="com_cost")
+        p3.write("")
+        p3.write("")
+        if p3.button("➕ Agregar Ítem", use_container_width=True, key="btn_add_com"):
+            st.session_state.carrito_compra.append({
+                "sku": sku_c, "prenda": r_sc["PRENDA"], "talla": r_sc["TALLA"],
+                "cantidad": int(qty_c), "costo_unitario": float(cost_c),
+                "ultimo_costo_prev": ult_c
+            })
+            st.rerun()
+
+        if ult_c > 0 and cost_c > ult_c * 1.10:
+            var_pct = ((cost_c - ult_c) / ult_c) * 100
+            st.warning(f"⚠️ **Alerta de sobrecosto:** Este precio es **{var_pct:.1f}% mayor** al último costo registrado ({fmt_cop(ult_c)}).")
+
+        if not st.session_state.carrito_compra:
+            st.info("Agrega los artículos que vienen en la factura o remisión.")
+        else:
+            sub_tot = 0.0
+            und_tot = 0
+            for idx_c, it in enumerate(st.session_state.carrito_compra):
+                lin = it["cantidad"] * it["costo_unitario"]
+                sub_tot += lin
+                und_tot += it["cantidad"]
+                cc1, cc2 = st.columns([4.2, 0.8])
+                cc1.markdown(f"- **{it['cantidad']}x** `{it['sku']}` ({it['prenda']} T.{it['talla']}) @ {fmt_cop(it['costo_unitario'])} = **{fmt_cop(lin)}**")
+                if cc2.button("🗑️", key=f"del_com_{idx_c}"):
+                    st.session_state.carrito_compra.pop(idx_c)
+                    st.rerun()
+
+            iva_val = sub_tot * (iva_pct / 100.0)
+            tot_fac = sub_tot + iva_val
+            st.markdown(f"""
+            <div style="background:#F8FAFC; padding:10px 14px; border-radius:8px; border:1px solid #CBD5E1; margin:8px 0;">
+                <b>Unidades:</b> {und_tot:,} &nbsp;|&nbsp; <b>Subtotal:</b> {fmt_cop(sub_tot)} &nbsp;|&nbsp;
+                <b>IVA ({iva_pct}%):</b> {fmt_cop(iva_val)} &nbsp;|&nbsp; <b style="color:#D90429;">TOTAL FACTURA: {fmt_cop(tot_fac)}</b>
+            </div>
+            """, unsafe_allow_html=True)
+
+            bc1, bc2 = st.columns([2.2, 1])
+            if bc1.button("💾 Registrar Ingreso y Actualizar Costos CPP", type="primary", use_container_width=True, key="btn_save_com"):
+                if not prov_final or not num_fac:
+                    st.error("El Proveedor y el Número de Factura/Remisión son obligatorios.")
+                else:
+                    try:
+                        payload = {
+                            "action": "registrar_compra_ingreso",
+                            "actor": user["nombre"],
+                            "fecha_recepcion": f_rec.strftime("%Y-%m-%d"),
+                            "proveedor": prov_final,
+                            "nit_proveedor": nit_final,
+                            "tipo_doc": tipo_doc,
+                            "num_factura": num_fac,
+                            "id_requisicion": "" if req_asoc.startswith("(") else req_asoc,
+                            "iva": round(iva_val),
+                            "observaciones": obs_com.strip(),
+                            "items": st.session_state.carrito_compra
+                        }
+                        if soporte_up is not None:
+                            b64_s, mime_s, fname_s = preparar_archivo_soporte(soporte_up)
+                            payload["archivo_base64"] = b64_s
+                            payload["archivo_mime"] = mime_s
+                            payload["archivo_nombre"] = fname_s
+
+                        res = enviar_post_inv(payload, "⏳ Registrando ingreso, recalculando CPP y subiendo soporte...")
+                        st.session_state.carrito_compra = []
+                        limpiar_cache()
+                        st.success(f"✅ Ingreso **{res['id_ingreso']}** registrado ({res['total_unidades']} und). Costo Promedio Ponderado actualizado.")
+                        time.sleep(1.2)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Error registrando ingreso: {e}")
+
+            if bc2.button("🧹 Limpiar", use_container_width=True, key="btn_clr_com"):
+                st.session_state.carrito_compra = []
+                st.rerun()
+
+    st.divider()
+    st.markdown("#### 📚 Historial de Ingresos y Facturas Registradas")
+    if df_com.empty:
+        st.info("No hay ingresos por compra registrados todavía.")
+    else:
+        cols_cm = [c for c in ["ID_INGRESO", "FECHA_RECEPCION", "PROVEEDOR", "TIPO_DOC", "NUM_FACTURA_REMISION", "ID_REQUISICION", "TOTAL_UNIDADES", "TOTAL_FACTURA", "USUARIO_REGISTRO", "LINK_DRIVE_SOPORTE"] if c in df_com.columns]
+        st.dataframe(
+            df_com[cols_cm].iloc[::-1],
+            use_container_width=True,
+            hide_index=True,
+            column_config={"LINK_DRIVE_SOPORTE": st.column_config.LinkColumn("Soporte Drive")}
+        )
+
+# ==============================================================================
+# PESTAÑA 4: DEVOLUCIONES, CUARENTENA Y PAZ Y SALVO
+# ==============================================================================
+def render_tab_devoluciones():
+    st.subheader("↩️ Devoluciones de Colaboradores, Cuarentena y Paz y Salvo")
+    sub1, sub2 = st.tabs(["↩️ Registrar Devolución / Retiro", "🧼 Gestión de Cuarentena / Lavandería"])
+
+    with sub1:
+        st.caption("Recibe dotación por retiro, despido, desistimiento o mal estado. Separa automáticamente Stock Nuevo, Recuperado, Cuarentena y Bajas, y calcula descuentos a nómina.")
+
+        d1, d2, d3 = st.columns([1.2, 1.6, 1.2])
+        ced_dev = d1.text_input("Cédula del Colaborador *", key="dev_ced").strip()
+
+        # Buscar automáticamente entregas previas de esta cédula
+        nom_sug = ""
+        ciu_sug = "CALI"
+        if ced_dev and not df_act.empty and "CEDULA" in df_act.columns:
+            actas_c = df_act[df_act["CEDULA"].astype(str).str.strip() == ced_dev]
+            if not actas_c.empty:
+                nom_sug = str(actas_c.iloc[-1].get("NOMBRE_COLAB", ""))
+                ciu_sug = str(actas_c.iloc[-1].get("CIUDAD", "CALI"))
+                with st.expander(f"📋 Historial de Dotación Entregada a C.C. {ced_dev} ({len(actas_c)} acta(s))", expanded=True):
+                    for _, ac in actas_c.iterrows():
+                        try:
+                            dets = json.loads(ac.get("DETALLE_JSON", "[]") or "[]")
+                            resumen_p = ", ".join([f"{x['cantidad']}x {x['prenda']} T.{x['talla']}" for x in dets])
+                        except Exception:
+                            resumen_p = ""
+                        st.markdown(f"- **`{ac['ID_ACTA']}`** ({ac['FECHA_ENTREGA']} · {ac['MOTIVO_ENTREGA']}): {resumen_p}")
+
+        nom_dev = d2.text_input("Nombre Completo *", value=nom_sug, key="dev_nom").strip().upper()
+        ciu_dev = d3.text_input("Ciudad / Sede", value=ciu_sug, key="dev_ciu").strip().upper()
+
+        d4, d5, d6 = st.columns(3)
+        mot_dev = d4.selectbox("Motivo de Devolución *", MOTIVOS_DEVOLUCION, key="dev_mot")
+        f_dev = d5.date_input("Fecha de Devolución", value=date.today(), key="dev_fec")
+        obs_dev = d6.text_input("Observaciones", placeholder="Ej: Botas rotas por uso, camisa sin estrenar...", key="dev_obs")
+
+        col_ok, col_fa = st.columns(2, gap="large")
+        skus_all = df_sku.copy()
+        skus_all["LABEL"] = skus_all.apply(lambda r: f"{r['SKU']} | {r['PRENDA']} ({r['GENERO']}) T.{r['TALLA']}", axis=1)
+
+        with col_ok:
+            st.markdown("##### ✅ Prendas que SÍ Devuelve")
+            s_ok = st.selectbox("Artículo devuelto:", skus_all["SKU"].tolist(), format_func=lambda s: skus_all.loc[skus_all["SKU"]==s, "LABEL"].values[0], key="dev_sku_ok")
+            ro = skus_all[skus_all["SKU"] == s_ok].iloc[0]
+            k1, k2 = st.columns([0.8, 1.8])
+            q_ok = k1.number_input("Cant.", min_value=1, max_value=50, value=1, key="dev_q_ok")
+            dest_ok = k2.selectbox("Destino en Inventario", list(DESTINOS_DEVOLUCION.keys()), format_func=lambda k: DESTINOS_DEVOLUCION[k], key="dev_dest_ok")
+            est_fis = st.text_input("Detalle estado físico", value="Buen estado / Revisar", key="dev_fis_ok")
+            if st.button("➕ Agregar Prenda Devuelta", use_container_width=True, key="btn_add_dok"):
+                st.session_state.carrito_dev_ok.append({
+                    "sku": s_ok, "prenda": ro["PRENDA"], "talla": ro["TALLA"],
+                    "cantidad": int(q_ok), "destino": dest_ok, "estado_fisico": est_fis.strip()
+                })
+                st.rerun()
+
+            for i, it in enumerate(st.session_state.carrito_dev_ok):
+                x1, x2 = st.columns([4, 1])
+                x1.markdown(f"- **{it['cantidad']}x** {it['prenda']} T.{it['talla']} → `{it['destino']}`")
+                if x2.button("🗑️", key=f"del_dok_{i}"):
+                    st.session_state.carrito_dev_ok.pop(i)
+                    st.rerun()
+
+        with col_fa:
+            st.markdown("##### ❌ Prendas NO Devueltas (Descuento Nómina)")
+            s_fa = st.selectbox("Artículo faltante:", skus_all["SKU"].tolist(), format_func=lambda s: skus_all.loc[skus_all["SKU"]==s, "LABEL"].values[0], key="dev_sku_fa")
+            rf = skus_all[skus_all["SKU"] == s_fa].iloc[0]
+            cpp_fa = int(rf["COSTO_PROMEDIO"])
+            f1, f2 = st.columns([0.8, 1.4])
+            q_fa = f1.number_input("Cant.", min_value=1, max_value=50, value=1, key="dev_q_fa")
+            val_fa = f2.number_input("Valor a descontar ($ total)", min_value=0, max_value=5000000, value=cpp_fa * int(q_fa), step=1000, key="dev_val_fa")
+            if st.button("➕ Agregar Faltante / Descuento", use_container_width=True, key="btn_add_dfa"):
+                st.session_state.carrito_dev_falt.append({
+                    "sku": s_fa, "prenda": rf["PRENDA"], "talla": rf["TALLA"],
+                    "cantidad": int(q_fa), "valor_descuento": float(val_fa)
+                })
+                st.rerun()
+
+            tot_desc = 0.0
+            for i, it in enumerate(st.session_state.carrito_dev_falt):
+                tot_desc += it["valor_descuento"]
+                y1, y2 = st.columns([4, 1])
+                y1.markdown(f"- **{it['cantidad']}x** {it['prenda']} T.{it['talla']} → Descuento: **{fmt_cop(it['valor_descuento'])}**")
+                if y2.button("🗑️", key=f"del_dfa_{i}"):
+                    st.session_state.carrito_dev_falt.pop(i)
+                    st.rerun()
+            if tot_desc > 0:
+                st.error(f"💸 **Total a descontar en liquidación/nómina:** {fmt_cop(tot_desc)}")
+
+        st.write("")
+        if st.button("💾 Registrar Devolución y Generar Paz y Salvo (.PDF)", type="primary", use_container_width=True, key="btn_save_dev"):
+            if not ced_dev or not nom_dev:
+                st.error("Cédula y Nombre son obligatorios.")
+            elif not st.session_state.carrito_dev_ok and not st.session_state.carrito_dev_falt:
+                st.error("Agrega al menos una prenda devuelta o un elemento faltante.")
+            else:
+                try:
+                    tot_desc_calc = sum(x["valor_descuento"] for x in st.session_state.carrito_dev_falt)
+                    dest_res = ", ".join(sorted(set(x["destino"] for x in st.session_state.carrito_dev_ok))) or "SOLO DESCUENTO"
+                    res = enviar_post_inv({
+                        "action": "registrar_devolucion",
+                        "actor": user["nombre"],
+                        "fecha_dev": f_dev.strftime("%Y-%m-%d"),
+                        "cedula": ced_dev,
+                        "nombre_colab": nom_dev,
+                        "ciudad": ciu_dev,
+                        "motivo_dev": mot_dev,
+                        "estado_fisico": obs_dev.strip(),
+                        "destino_resumen": dest_res,
+                        "items_devueltos": st.session_state.carrito_dev_ok,
+                        "items_faltantes": st.session_state.carrito_dev_falt,
+                        "valor_descuento_nomina": tot_desc_calc,
+                        "observaciones": obs_dev.strip()
+                    }, "⏳ Registrando devolución y actualizando inventarios...")
+
+                    if REPORTLAB_OK:
+                        pdf_ps = generar_pdf_paz_y_salvo({
+                            "id_dev": res["id_dev"],
+                            "fecha_dev": f_dev.strftime("%Y-%m-%d"),
+                            "cedula": ced_dev,
+                            "nombre_colab": nom_dev,
+                            "ciudad": ciu_dev,
+                            "motivo_dev": mot_dev,
+                            "items_devueltos": st.session_state.carrito_dev_ok,
+                            "items_faltantes": st.session_state.carrito_dev_falt,
+                            "valor_descuento_nomina": tot_desc_calc,
+                            "observaciones": obs_dev.strip(),
+                            "actor": user["nombre"]
+                        })
+                        st.session_state.ultimo_paz_salvo_pdf = {
+                            "id_dev": res["id_dev"],
+                            "bytes": pdf_ps,
+                            "filename": f"PAZ_Y_SALVO_DOTACION_{ced_dev}_{res['id_dev']}.pdf"
+                        }
+
+                    st.session_state.carrito_dev_ok = []
+                    st.session_state.carrito_dev_falt = []
+                    limpiar_cache()
+                    st.success(f"✅ Devolución **{res['id_dev']}** registrada correctamente.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"❌ Error registrando devolución: {e}")
+
+        if st.session_state.ultimo_paz_salvo_pdf:
+            ps = st.session_state.ultimo_paz_salvo_pdf
+            st.download_button(
+                f"⬇️ Descargar {ps['filename']}",
+                data=ps["bytes"],
+                file_name=ps["filename"],
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True
+            )
+
+        if not df_dev.empty:
+            st.divider()
+            st.markdown("#### 📋 Historial de Devoluciones y Liquidados")
+            cols_dv = [c for c in ["ID_DEV", "FECHA_DEV", "CEDULA", "NOMBRE_COLAB", "MOTIVO_DEV", "DESTINO_INVENTARIO", "VALOR_DESCUENTO_NOMINA", "PAZ_Y_SALVO_ESTADO", "OBSERVACIONES"] if c in df_dev.columns]
+            st.dataframe(df_dev[cols_dv].iloc[::-1], use_container_width=True, hide_index=True)
+
+    with sub2:
+        st.markdown("#### 🧼 Stock Pendiente en Cuarentena / Lavandería")
+        df_cuar = df_sku[df_sku["STOCK_CUARENTENA"] > 0]
+        if df_cuar.empty:
+            st.success("🎉 No hay prendas pendientes en cuarentena / lavandería.")
+        else:
+            st.dataframe(df_cuar[["SKU", "PRENDA", "GENERO", "TALLA", "STOCK_CUARENTENA"]], use_container_width=True, hide_index=True)
+            q1, q2, q3 = st.columns(3)
+            sku_q = q1.selectbox("SKU a liberar:", df_cuar["SKU"].tolist(), key="cuar_sku")
+            max_q = int(df_cuar.loc[df_cuar["SKU"] == sku_q, "STOCK_CUARENTENA"].values[0])
+            cant_q = q2.number_input("Cantidad", min_value=1, max_value=max_q, value=max_q, key="cuar_qty")
+            dest_q = q3.selectbox("Destino final", ["RECUPERADO", "BAJA"], key="cuar_dest")
+            obs_q = st.text_input("Nota de revisión / lavandería", key="cuar_obs")
+            if st.button("✅ Confirmar Movimiento de Cuarentena", type="primary"):
+                try:
+                    enviar_post_inv({
+                        "action": "mover_cuarentena",
+                        "actor": user["nombre"],
+                        "sku": sku_q,
+                        "cantidad": int(cant_q),
+                        "destino": dest_q,
+                        "observaciones": obs_q.strip()
+                    }, "⏳ Liberando prendas de cuarentena...")
+                    limpiar_cache()
+                    st.success("✅ Stock de cuarentena actualizado.")
+                    time.sleep(1)
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Error: {e}")
+
+# ==============================================================================
+# PESTAÑA 5: TRASLADOS A SEDES Y CUSTODIA TEMPORAL
+# ==============================================================================
+def render_tab_custodia():
+    st.subheader("🗺️ Traslados a Sedes Satélite y Custodia Temporal")
+    st.caption("Controla dotación enviada a Palmira, Terminal Bogotá, Medellín o en custodia temporal (ej. Alexandra / Lukas) para que ninguna prenda quede en el limbo.")
+
+    c1, c2 = st.columns([1.1, 1.5], gap="large")
+    with c1:
+        st.markdown("#### 📤 Registrar Envío en Traslado / Custodia")
+        bods = df_bod[df_bod["ID_BODEGA"] != "BOD-01"] if (not df_bod.empty and "ID_BODEGA" in df_bod.columns) else pd.DataFrame()
+        opciones_bod = [f"{r['ID_BODEGA']} - {r['NOMBRE_BODEGA']}" for _, r in bods.iterrows()] if not bods.empty else ["BOD-02 - Sede Palmira", "BOD-03 - Terminal Bogotá"]
+
+        with st.form("form_custodia_envio"):
+            bod_dest = st.selectbox("Sede o Custodio Destino *", opciones_bod)
+            resp_cus = st.text_input("Persona Responsable que Recibe *", placeholder="Ej: Alexandra / Jahn Lukas / Conductor Van")
+            skus_disp = df_sku[(df_sku["STOCK_NUEVO"] > 0) | (df_sku["STOCK_RECUPERADO"] > 0)]
+            if skus_disp.empty:
+                st.warning("No hay stock disponible para trasladar.")
+                sku_cus = None
+            else:
+                sku_cus = st.selectbox(
+                    "Prenda a enviar *",
+                    skus_disp["SKU"].tolist(),
+                    format_func=lambda s: f"{s} | {skus_disp.loc[skus_disp['SKU']==s, 'PRENDA'].values[0]} T.{skus_disp.loc[skus_disp['SKU']==s, 'TALLA'].values[0]} (N:{int(skus_disp.loc[skus_disp['SKU']==s, 'STOCK_NUEVO'].values[0])} / R:{int(skus_disp.loc[skus_disp['SKU']==s, 'STOCK_RECUPERADO'].values[0])})"
+                )
+            cc1, cc2 = st.columns(2)
+            cond_cus = cc1.selectbox("Condición", ["NUEVO", "RECUPERADO"])
+            qty_cus = cc2.number_input("Cantidad", min_value=1, max_value=200, value=1)
+            cand_asig = st.text_input("Candidato destinado (opcional)", placeholder="Ej: Si es para un ingreso específico")
+            obs_cus = st.text_input("Observaciones / Guía de envío")
+
+            if st.form_submit_button("🚚 Registrar Envío en Custodia", type="primary", use_container_width=True):
+                if not sku_cus or not resp_cus.strip():
+                    st.error("Selecciona una prenda e indica el responsable.")
+                else:
+                    try:
+                        res = enviar_post_inv({
+                            "action": "registrar_custodia",
+                            "actor": user["nombre"],
+                            "bodega_custodio": bod_dest,
+                            "responsable_custodio": resp_cus.strip().upper(),
+                            "sku": sku_cus,
+                            "estado_prenda": cond_cus,
+                            "cantidad": int(qty_cus),
+                            "candidato_asignado": cand_asig.strip().upper(),
+                            "observaciones": obs_cus.strip()
+                        }, "⏳ Registrando traslado en custodia...")
+                        limpiar_cache()
+                        st.success(f"✅ Traslado **{res['id_custodia']}** registrado.")
+                        time.sleep(1)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ {e}")
+
+    with c2:
+        st.markdown("#### 📋 Prendas Actualmente en Custodia / Tránsito")
+        if df_cus.empty:
+            st.info("No hay registros de custodia.")
+        else:
+            abiertas_c = df_cus[df_cus["ESTADO"].isin(["EN CUSTODIA", "PARCIAL"])].copy()
+            if abiertas_c.empty:
+                st.success("🎉 No hay prendas pendientes en custodia o tránsito.")
+            else:
+                st.dataframe(
+                    abiertas_c[["ID_CUSTODIA", "FECHA_ENVIO", "BODEGA_CUSTODIO", "RESPONSABLE_CUSTODIO", "SKU", "PRENDA", "TALLA", "CANTIDAD_PENDIENTE", "CANDIDATO_ASIGNADO"]],
+                    use_container_width=True, hide_index=True
+                )
+                with st.form("form_cerrar_cus"):
+                    id_c_sel = st.selectbox("Seleccione traslado a cerrar / liquidar:", abiertas_c["ID_CUSTODIA"].tolist())
+                    f_c = abiertas_c[abiertas_c["ID_CUSTODIA"] == id_c_sel].iloc[0]
+                    max_p = int(f_c["CANTIDAD_PENDIENTE"])
+                    x1, x2 = st.columns(2)
+                    tipo_ci = x1.selectbox("Resolución", ["ENTREGADO_FINAL", "RETORNO_BODEGA"], format_func=lambda k: "✅ Confirmar Entregado a Colaborador" if k == "ENTREGADO_FINAL" else "↩️ Retornó a Bodega Principal (No ingresó)")
+                    qty_ci = x2.number_input("Cantidad a cerrar", min_value=1, max_value=max_p, value=max_p)
+                    obs_ci = st.text_input("Nota de cierre / Nombre del colaborador final")
+                    if st.form_submit_button("💾 Cerrar / Actualizar Custodia", type="primary", use_container_width=True):
+                        try:
+                            enviar_post_inv({
+                                "action": "cerrar_custodia",
+                                "actor": user["nombre"],
+                                "id_custodia": id_c_sel,
+                                "tipo_cierre": tipo_ci,
+                                "cantidad": int(qty_ci),
+                                "observaciones": obs_ci.strip()
+                            }, "⏳ Actualizando custodia...")
+                            limpiar_cache()
+                            st.success(f"✅ Custodia {id_c_sel} actualizada.")
+                            time.sleep(1)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error: {e}")
+
+# ==============================================================================
+# PESTAÑA 6: REQUISICIONES DE COMPRA (AUTOMÁTICAS DESDE ROP)
+# ==============================================================================
+def render_tab_requisiciones():
+    st.subheader("📝 Requisiciones de Compra Basadas en Punto de Reorden (ROP)")
+
+    st.markdown("#### 1️⃣ Generador Automático de Requisición (SKUs bajo Punto de Reorden)")
+    df_rop = df_sku[df_sku["SUGERIDO_PEDIR"] > 0].copy()
+    if df_rop.empty:
+        st.success("🎉 Ningún SKU está por debajo del Punto de Reorden en este momento.")
+    else:
+        st.warning(f"🚨 Hay **{len(df_rop)} SKUs** por debajo o iguales a su Punto de Reorden. Ajusta las cantidades que deseas pedir en la tabla:")
+        df_edit_in = df_rop[["SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN", "SUGERIDO_PEDIR", "ULTIMO_COSTO", "COSTO_PROMEDIO"]].copy()
+        df_edit_in["COSTO_REF"] = df_edit_in.apply(lambda r: r["ULTIMO_COSTO"] if r["ULTIMO_COSTO"] > 0 else r["COSTO_PROMEDIO"], axis=1)
+        df_edit_in["INCLUIR"] = True
+        df_edit_in["CANT_PEDIR"] = df_edit_in["SUGERIDO_PEDIR"].astype(int)
+
+        editado = st.data_editor(
+            df_edit_in[["INCLUIR", "SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN", "CANT_PEDIR", "COSTO_REF"]],
+            use_container_width=True,
+            hide_index=True,
+            disabled=["SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN"],
+            column_config={
+                "INCLUIR": st.column_config.CheckboxColumn("Pedir"),
+                "CANT_PEDIR": st.column_config.NumberColumn("Cant. a Pedir", min_value=0, step=1),
+                "COSTO_REF": st.column_config.NumberColumn("Costo Est. Unit ($)", min_value=0, step=1000, format="$%d")
+            },
+            key="ed_req_rop"
+        )
+
+        sel_pedir = editado[(editado["INCLUIR"] == True) & (editado["CANT_PEDIR"] > 0)]
+        tot_u_req = int(sel_pedir["CANT_PEDIR"].sum()) if not sel_pedir.empty else 0
+        tot_v_req = float((sel_pedir["CANT_PEDIR"] * sel_pedir["COSTO_REF"]).sum()) if not sel_pedir.empty else 0
+
+        r1, r2, r3 = st.columns([1.4, 1.0, 1.6])
+        prov_sug = r1.selectbox("Proveedor Sugerido", df_prv["RAZON_SOCIAL"].tolist() if not df_prv.empty else ["Por Definir"], key="req_prov_sug")
+        prio_req = r2.selectbox("Prioridad", ["URGENTE", "ALTA", "NORMAL"], key="req_prio")
+        obs_req = r3.text_input("Justificación / Observaciones", value="Reposición automática por Punto de Reorden (ROP)", key="req_obs")
+
+        st.info(f"📋 **Resumen borrador:** `{len(sel_pedir)}` SKUs · **`{tot_u_req:,}` unidades** · Presupuesto estimado: **`{fmt_cop(tot_v_req)}`**")
+
+        if st.button("📨 Crear Requisición y Enviar a Aprobación de Gerencia", type="primary", disabled=sel_pedir.empty):
+            items_req = []
+            for _, rr in sel_pedir.iterrows():
+                items_req.append({
+                    "sku": rr["SKU"], "prenda": f"{rr['PRENDA']} ({rr['GENERO']})", "talla": str(rr["TALLA"]),
+                    "stock_actual": int(rr["STOCK_NUEVO"]), "rop": int(rr["PUNTO_REORDEN"]),
+                    "cantidad": int(rr["CANT_PEDIR"]), "costo_estimado": float(rr["COSTO_REF"])
+                })
+            try:
+                res = enviar_post_inv({
+                    "action": "crear_requisicion",
+                    "actor": user["nombre"],
+                    "prioridad": prio_req,
+                    "proveedor_sugerido": prov_sug,
+                    "total_unidades": tot_u_req,
+                    "costo_estimado": round(tot_v_req),
+                    "observaciones": obs_req.strip(),
+                    "items": items_req
+                }, "⏳ Creando requisición de compra...")
+                limpiar_cache()
+                st.success(f"✅ Requisición **{res['id_requisicion']}** creada y lista para aprobación de Don José.")
+                time.sleep(1.2)
+                st.rerun()
+            except Exception as e:
+                st.error(f"Error creando requisición: {e}")
+
+    st.divider()
+    st.markdown("#### 2️⃣ Bandeja de Requisiciones, Aprobación (Gerencia) y Descarga PDF")
+    if df_req.empty:
+        st.info("No hay requisiciones generadas aún.")
+    else:
+        cols_rq = [c for c in ["ID_REQ_COMPRA", "FECHA_SOLICITUD", "SOLICITADO_POR", "PRIORIDAD", "PROVEEDOR_SUGERIDO", "TOTAL_UNIDADES_SOLIC", "UNIDADES_RECIBIDAS", "COSTO_ESTIMADO", "ESTADO", "APROBADO_POR"] if c in df_req.columns]
+        st.dataframe(df_req[cols_rq].iloc[::-1], use_container_width=True, hide_index=True)
+
+        req_sel = st.selectbox("Seleccione Requisición para ver PDF o Aprobar:", df_req["ID_REQ_COMPRA"].iloc[::-1].tolist(), key="sel_req_ver")
+        row_rq = df_req[df_req["ID_REQ_COMPRA"] == req_sel].iloc[0].to_dict()
+
+        b_pdf, b_apr, b_rec = st.columns([1.4, 1, 1])
+        with b_pdf:
+            if REPORTLAB_OK:
+                pdf_rq = generar_pdf_requisicion(row_rq)
+                st.download_button(
+                    f"📕 Descargar Requisición {req_sel} (.PDF)",
+                    data=pdf_rq,
+                    file_name=f"REQUISICION_{req_sel}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True
+                )
+        if "aprobar_req" in permisos and row_rq.get("ESTADO") == "PENDIENTE APROBACION":
+            if b_apr.button("✅ Aprobar Requisición", type="primary", use_container_width=True):
+                enviar_post_inv({"action": "actualizar_requisicion", "actor": user["nombre"], "id_requisicion": req_sel, "estado": "APROBADA"}, "⏳ Aprobando requisición...")
+                limpiar_cache()
+                st.success(f"✅ Requisición {req_sel} APROBADA.")
+                time.sleep(1)
+                st.rerun()
+            if b_rec.button("❌ Rechazar", use_container_width=True):
+                enviar_post_inv({"action": "actualizar_requisicion", "actor": user["nombre"], "id_requisicion": req_sel, "estado": "RECHAZADA"}, "⏳ Rechazando requisición...")
+                limpiar_cache()
+                st.warning(f"Requisición {req_sel} marcada como RECHAZADA.")
+                time.sleep(1)
+                st.rerun()
+
+# ==============================================================================
+# PESTAÑA 7: KARDEX, CATÁLOGO (COSTOS / ROP) Y CONTEO FÍSICO
+# ==============================================================================
+def render_tab_kardex_catalogo():
+    st.subheader("📜 Kardex Inmutable, Parámetros de Costos/ROP y Toma Física")
+    sub_k, sub_cat, sub_cf = st.tabs(["📜 Kardex Histórico", "🏷️ Catálogo SKUs, Costos y ROP", "📋 Conteo Físico (Auditoría)"])
+
+    with sub_k:
+        if df_kar.empty:
+            st.info("No hay movimientos en el Kardex.")
+        else:
+            kf1, kf2, kf3 = st.columns(3)
+            tipos_m = sorted(df_kar["TIPO_MOV"].astype(str).unique())
+            f_tm = kf1.multiselect("Tipo de Movimiento", tipos_m, key="kar_tm")
+            f_sku_k = kf2.text_input("Filtrar por SKU o Prenda", key="kar_sku")
+            f_ter = kf3.text_input("Filtrar por Cédula, Colaborador o Documento", key="kar_ter")
+
+            df_kv = df_kar.iloc[::-1].copy()
+            if f_tm:
+                df_kv = df_kv[df_kv["TIPO_MOV"].isin(f_tm)]
+            if f_sku_k.strip():
+                q = f_sku_k.strip()
+                df_kv = df_kv[df_kv["SKU"].astype(str).str.contains(q, case=False, na=False) | df_kv["PRENDA"].astype(str).str.contains(q, case=False, na=False)]
+            if f_ter.strip():
+                q = f_ter.strip()
+                df_kv = df_kv[
+                    df_kv["CEDULA_COLAB"].astype(str).str.contains(q, case=False, na=False) |
+                    df_kv["NOMBRE_COLAB"].astype(str).str.contains(q, case=False, na=False) |
+                    df_kv["DOC_REFERENCIA"].astype(str).str.contains(q, case=False, na=False)
+                ]
+            st.dataframe(df_kv, use_container_width=True, hide_index=True)
+            st.download_button(
+                "📥 Descargar Kardex Filtrado (.CSV)",
+                data=df_kv.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"KARDEX_SERGEM_{date.today()}.csv",
+                mime="text/csv"
+            )
+
+    with sub_cat:
+        if "catalogo" not in permisos:
+            st.info("Solo Gerencia y Administrador pueden editar costos maestros, parámetros de ROP o crear nuevos SKUs.")
+        else:
+            modo_s = st.radio("Acción:", ["✏️ Editar Costo / ROP de SKU Existente", "➕ Crear Nuevo SKU"], horizontal=True)
+            if modo_s.startswith("✏️"):
+                sku_ed = st.selectbox("Seleccione SKU:", df_sku["SKU"].tolist(), key="cat_ed_sku")
+                rs = df_sku[df_sku["SKU"] == sku_ed].iloc[0]
+                with st.form("form_edit_sku"):
+                    x1, x2, x3, x4 = st.columns(4)
+                    n_cpp = x1.number_input("Costo Promedio ($)", min_value=0, value=int(rs["COSTO_PROMEDIO"]), step=1000)
+                    n_ult = x2.number_input("Último Costo ($)", min_value=0, value=int(rs["ULTIMO_COSTO"]), step=1000)
+                    n_dem = x3.number_input("Demanda Mensual Est.", min_value=0.0, value=float(rs["DEMANDA_MENSUAL_EST"]), step=0.5)
+                    n_lt = x4.number_input("Lead Time Prov. (días)", min_value=1, value=int(rs["LEAD_TIME_DIAS"] or 10))
+                    x5, x6, x7, x8 = st.columns(4)
+                    n_seg = x5.number_input("Stock Seguridad", min_value=0, value=int(rs["STOCK_SEGURIDAD"]))
+                    n_max = x6.number_input("Stock Máximo", min_value=0, value=int(rs["STOCK_MAXIMO"]))
+                    n_prv = x7.text_input("Proveedor Habitual", value=str(rs["PROVEEDOR_HABITUAL"]))
+                    n_act = x8.selectbox("Activo", ["SI", "NO"], index=0 if str(rs["ACTIVO"]).upper() == "SI" else 1)
+
+                    rop_prev = math.ceil((n_dem / 30.0) * n_lt + n_seg) if n_dem > 0 else n_seg
+                    st.caption(f"📐 Punto de Reorden (ROP) resultante con estos parámetros: **{rop_prev} unidades**")
+
+                    if st.form_submit_button("💾 Guardar Cambios del SKU", type="primary", use_container_width=True):
+                        enviar_post_inv({
+                            "action": "upsert_sku",
+                            "actor": user["nombre"],
+                            "data": {
+                                "SKU": sku_ed, "COSTO_PROMEDIO": n_cpp, "ULTIMO_COSTO": n_ult,
+                                "DEMANDA_MENSUAL_EST": n_dem, "LEAD_TIME_DIAS": n_lt,
+                                "STOCK_SEGURIDAD": n_seg, "STOCK_MAXIMO": n_max,
+                                "PROVEEDOR_HABITUAL": n_prv, "ACTIVO": n_act
+                            }
+                        }, "⏳ Actualizando SKU...")
+                        limpiar_cache()
+                        st.success(f"✅ SKU {sku_ed} actualizado.")
+                        time.sleep(1)
+                        st.rerun()
+            else:
+                with st.form("form_new_sku"):
+                    n1, n2, n3, n4 = st.columns(4)
+                    c_sku = n1.text_input("Código SKU * (ej: GOR-U-U)").strip().upper()
+                    c_cat = n2.selectbox("Categoría", CATEGORIAS_SKU)
+                    c_pre = n3.text_input("Nombre Prenda * (ej: GORRA CORPORATIVA)").strip().upper()
+                    c_gen = n4.selectbox("Género", GENEROS_SKU)
+                    n5, n6, n7, n8 = st.columns(4)
+                    c_tal = n5.text_input("Talla * (ej: UNICA, M, 40)").strip().upper()
+                    c_tip = n6.selectbox("Tipo Activo", TIPOS_ACTIVO)
+                    c_und = n7.selectbox("Unidad", UNIDADES_SKU)
+                    c_cos = n8.number_input("Costo Inicial ($)", min_value=0, value=0, step=1000)
+                    if st.form_submit_button("➕ Crear SKU en Catálogo", type="primary", use_container_width=True):
+                        if not c_sku or not c_pre or not c_tal:
+                            st.error("SKU, Prenda y Talla son obligatorios.")
+                        else:
+                            enviar_post_inv({
+                                "action": "upsert_sku",
+                                "actor": user["nombre"],
+                                "data": {
+                                    "SKU": c_sku, "CATEGORIA": c_cat, "PRENDA": c_pre, "GENERO": c_gen,
+                                    "TALLA": c_tal, "TIPO_ACTIVO": c_tip, "UNIDAD": c_und,
+                                    "COSTO_PROMEDIO": c_cos, "ULTIMO_COSTO": c_cos, "ACTIVO": "SI"
+                                }
+                            }, "⏳ Creando SKU...")
+                            limpiar_cache()
+                            st.success(f"✅ SKU {c_sku} creado.")
+                            time.sleep(1)
+                            st.rerun()
+
+    with sub_cf:
+        if "conteo" not in permisos:
+            st.info("No tienes permisos para registrar ajustes de conteo físico.")
+        else:
+            st.markdown("#### 📋 Ajuste por Toma Física (Conteo Cíclico)")
+            st.caption("Compara el inventario teórico del sistema contra el conteo físico real en bodega y registra la diferencia auditada en el Kardex.")
+            cf1, cf2 = st.columns(2)
+            sku_cf = cf1.selectbox("SKU a auditar:", df_sku["SKU"].tolist(), format_func=lambda s: f"{s} | {df_sku.loc[df_sku['SKU']==s, 'PRENDA'].values[0]} T.{df_sku.loc[df_sku['SKU']==s, 'TALLA'].values[0]}", key="cf_sku")
+            cond_cf = cf2.selectbox("Condición", ["NUEVO", "RECUPERADO"], key="cf_cond")
+            rcf = df_sku[df_sku["SKU"] == sku_cf].iloc[0]
+            teorico = int(rcf["STOCK_NUEVO"] if cond_cf == "NUEVO" else rcf["STOCK_RECUPERADO"])
+            cpp_cf = float(rcf["COSTO_PROMEDIO"]) if cond_cf == "NUEVO" else 0.0
+
+            cf3, cf4 = st.columns(2)
+            cf3.metric("Stock Teórico Actual", teorico)
+            fisico = cf4.number_input("Conteo Físico Real *", min_value=0, max_value=10000, value=teorico, key="cf_val")
+            diff = fisico - teorico
+            if diff != 0:
+                st.warning(f"⚖️ **Diferencia detectada:** `{diff:+d}` unidades · Impacto financiero: **`{fmt_cop(abs(diff) * cpp_cf)}`**")
+            obs_cf = st.text_input("Motivo / Soporte de la Toma Física *", placeholder="Ej: Conteo cíclico mensual verificado con bodega...", key="cf_obs")
+
+            if st.button("💾 Aplicar Ajuste de Inventario Auditado", type="primary", disabled=(diff == 0)):
+                if not obs_cf.strip():
+                    st.error("Indica el motivo del ajuste para la auditoría.")
+                else:
+                    enviar_post_inv({
+                        "action": "registrar_ajuste_conteo",
+                        "actor": user["nombre"],
+                        "sku": sku_cf,
+                        "estado_prenda": cond_cf,
+                        "conteo_fisico": int(fisico),
+                        "observaciones": obs_cf.strip()
+                    }, "⏳ Registrando ajuste en Kardex...")
+                    limpiar_cache()
+                    st.success("✅ Ajuste aplicado y auditado.")
+                    time.sleep(1)
+                    st.rerun()
+
+# ==============================================================================
+# PESTAÑA 8: ADMINISTRACIÓN, PROVEEDORES, USUARIOS Y AUDITORÍA
+# ==============================================================================
+def render_tab_admin():
+    st.subheader("⚙️ Administración del Sistema, Proveedores y Bitácora")
+    sa1, sa2, sa3, sa4 = st.tabs(["🏢 Proveedores y Bodegas", "👥 Usuarios y PIN", "🔧 Parámetros", "🛡️ Auditoría"])
+
+    with sa1:
+        c_p, c_b = st.columns(2, gap="large")
+        with c_p:
+            st.markdown("##### 🏢 Proveedores")
+            if not df_prv.empty:
+                st.dataframe(df_prv, use_container_width=True, hide_index=True)
+            with st.form("form_prv"):
+                p_id = st.text_input("ID Proveedor (ej: PRV-003)").strip().upper()
+                p_rs = st.text_input("Razón Social *").strip().upper()
+                p_nit = st.text_input("NIT").strip()
+                p_tel = st.text_input("Teléfono / Contacto").strip()
+                p_lt = st.number_input("Lead Time Promedio (días)", min_value=1, value=10)
+                if st.form_submit_button("💾 Guardar Proveedor", type="primary", use_container_width=True):
+                    if p_id and p_rs:
+                        enviar_post_inv({
+                            "action": "upsert_proveedor", "actor": user["nombre"],
+                            "data": {"ID_PROV": p_id, "RAZON_SOCIAL": p_rs, "NIT": p_nit, "TELEFONO": p_tel, "LEAD_TIME_PROM_DIAS": p_lt, "ACTIVO": "SI"}
+                        }, "⏳ Guardando proveedor...")
+                        limpiar_cache()
+                        st.success("✅ Proveedor guardado.")
+                        st.rerun()
+        with c_b:
+            st.markdown("##### 🗺️ Bodegas y Custodios")
+            if not df_bod.empty:
+                st.dataframe(df_bod, use_container_width=True, hide_index=True)
+            with st.form("form_bod"):
+                b_id = st.text_input("ID Bodega (ej: BOD-05 o CUS-03)").strip().upper()
+                b_nom = st.text_input("Nombre Sede / Custodio *").strip()
+                b_tip = st.selectbox("Tipo", ["Sede Satélite", "Custodio Temporal", "Bodega Principal"])
+                b_ciu = st.text_input("Ciudad").strip()
+                b_res = st.text_input("Responsable").strip()
+                if st.form_submit_button("💾 Guardar Bodega / Custodio", type="primary", use_container_width=True):
+                    if b_id and b_nom:
+                        enviar_post_inv({
+                            "action": "upsert_bodega", "actor": user["nombre"],
+                            "data": {"ID_BODEGA": b_id, "NOMBRE_BODEGA": b_nom, "TIPO": b_tip, "CIUDAD": b_ciu, "RESPONSABLE": b_res, "ACTIVO": "SI"}
+                        }, "⏳ Guardando bodega...")
+                        limpiar_cache()
+                        st.success("✅ Bodega guardada.")
+                        st.rerun()
+
+    with sa2:
+        if not df_usr.empty:
+            st.dataframe(df_usr, use_container_width=True, hide_index=True)
+        with st.form("form_usr"):
+            u1, u2, u3 = st.columns(3)
+            ul = u1.text_input("Usuario (login) *").strip().lower()
+            un = u2.text_input("Nombre Completo *").strip()
+            ur = u3.selectbox("Rol", ROLES_SISTEMA)
+            u4, u5, u6 = st.columns(3)
+            up = u4.text_input("PIN *", max_chars=8).strip()
+            us = u5.text_input("Sede Asignada", value="Nacional").strip()
+            ua = u6.selectbox("Activo", ["SI", "NO"])
+            if st.form_submit_button("💾 Crear / Actualizar Usuario", type="primary", use_container_width=True):
+                if ul and un and up:
+                    enviar_post_inv({
+                        "action": "upsert_usuario", "actor": user["nombre"],
+                        "data": {"USUARIO": ul, "NOMBRE": un, "ROL": ur, "PIN": up, "SEDE_ASIGNADA": us, "ACTIVO": ua}
+                    }, "⏳ Guardando usuario...")
+                    limpiar_cache()
+                    st.success("✅ Usuario guardado.")
+                    st.rerun()
+
+    with sa3:
+        if not df_par.empty:
+            st.dataframe(df_par, use_container_width=True, hide_index=True)
+        with st.form("form_par"):
+            p_k = st.selectbox("Parámetro a modificar:", ["PERIODO_DOTACION_ACTUAL", "RESPONSABLE_DEFAULT", "BLOQUEAR_STOCK_NEGATIVO", "IVA_DEFECTO_PCT"])
+            p_v = st.text_input("Nuevo Valor", value=PARAMS.get(p_k, ""))
+            if st.form_submit_button("💾 Actualizar Parámetro", type="primary"):
+                enviar_post_inv({"action": "update_parametro", "actor": user["nombre"], "clave": p_k, "valor": p_v.strip()}, "⏳ Actualizando...")
+                limpiar_cache()
+                st.success("✅ Parámetro actualizado.")
+                st.rerun()
+
+    with sa4:
+        if not df_his.empty:
+            st.dataframe(df_his.iloc[::-1], use_container_width=True, hide_index=True)
+        else:
+            st.info("Sin registros de auditoría todavía.")
+
+# ==============================================================================
+# RENDERIZADO DE PESTAÑAS SEGÚN ROL
+# ==============================================================================
+tabs_cfg = []
+if "tablero" in permisos:
+    tabs_cfg.append(("📊 Tablero y Stock", render_tab_tablero))
+if "entregas" in permisos:
+    tabs_cfg.append(("📦 Entregas y Actas", render_tab_entregas))
+if "compras" in permisos:
+    tabs_cfg.append(("🚚 Ingresos / Facturas", render_tab_compras))
+if "devoluciones" in permisos:
+    tabs_cfg.append(("↩️ Devoluciones y Paz y Salvo", render_tab_devoluciones))
+if "custodia" in permisos:
+    tabs_cfg.append(("🗺️ Custodia / Sedes", render_tab_custodia))
+if "requisiciones" in permisos:
+    tabs_cfg.append(("📝 Requisiciones (ROP)", render_tab_requisiciones))
+if "kardex" in permisos:
+    tabs_cfg.append(("📜 Kardex, Costos y Conteo", render_tab_kardex_catalogo))
+if "admin" in permisos:
+    tabs_cfg.append(("⚙️ Administración", render_tab_admin))
+
+st_tabs = st.tabs([t[0] for t in tabs_cfg])
+for idx, (_, fn) in enumerate(tabs_cfg):
+    with st_tabs[idx]:
+        fn()
