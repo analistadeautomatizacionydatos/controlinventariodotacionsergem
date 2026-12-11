@@ -11,6 +11,7 @@ import json
 import copy
 import math
 import base64
+import zipfile
 import hashlib
 import html
 import docx
@@ -936,6 +937,83 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
     doc.save(buf)
     return buf.getvalue()
 
+def combinar_actas_docx(lista_bytes):
+    """Combina múltiples actas .docx basadas en la misma plantilla en un solo Word (1 página por colaborador) para imprimir en lote."""
+    if not lista_bytes:
+        return b""
+    if len(lista_bytes) == 1:
+        return lista_bytes[0]
+
+    base_doc = docx.Document(io.BytesIO(lista_bytes[0]))
+    base_body = base_doc.element.body
+    sectPr = base_body.find(qn("w:sectPr"))
+
+    # Márgenes uniformes compactos para garantizar 1 página por cada acta del lote
+    for sec in base_doc.sections:
+        sec.top_margin = Inches(0.42)
+        sec.bottom_margin = Inches(0.40)
+
+    # Asegurar IDs únicos de imágenes (docPr) para evitar advertencias de Word al repetir el logo
+    max_docpr_id = 100
+    for el in base_body.iter():
+        if el.tag.endswith("}docPr"):
+            try:
+                cur_id = int(el.get("id", "0"))
+                if cur_id > max_docpr_id:
+                    max_docpr_id = cur_id
+            except Exception:
+                pass
+
+    for next_b in lista_bytes[1:]:
+        next_doc = docx.Document(io.BytesIO(next_b))
+
+        # Salto de página limpio antes de la siguiente acta
+        p_brk = OxmlElement("w:p")
+        pPr = OxmlElement("w:pPr")
+        sp = OxmlElement("w:spacing")
+        sp.set(qn("w:before"), "0")
+        sp.set(qn("w:after"), "0")
+        sp.set(qn("w:line"), "20")
+        sp.set(qn("w:lineRule"), "exact")
+        pPr.append(sp)
+        p_brk.append(pPr)
+        r_brk = OxmlElement("w:r")
+        br = OxmlElement("w:br")
+        br.set(qn("w:type"), "page")
+        r_brk.append(br)
+        p_brk.append(r_brk)
+        if sectPr is not None:
+            sectPr.addprevious(p_brk)
+        else:
+            base_body.append(p_brk)
+
+        for child in list(next_doc.element.body):
+            tag = child.tag.split("}")[-1]
+            if tag in ("sectPr", "bookmarkStart", "bookmarkEnd"):
+                continue
+            cloned = copy.deepcopy(child)
+            for sub in cloned.iter():
+                if sub.tag.endswith("}docPr"):
+                    max_docpr_id += 1
+                    sub.set("id", str(max_docpr_id))
+                    sub.set("name", f"Picture {max_docpr_id}")
+            if sectPr is not None:
+                sectPr.addprevious(cloned)
+            else:
+                base_body.append(cloned)
+
+    buf = io.BytesIO()
+    base_doc.save(buf)
+    return buf.getvalue()
+
+def empaquetar_actas_zip(lista_actas):
+    """Empaqueta una lista de actas ({filename, bytes}) en un archivo .ZIP descargable."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for ac in lista_actas:
+            zf.writestr(ac["filename"], ac["bytes"])
+    return buf.getvalue()
+
 # ==============================================================================
 # GENERADORES DE REPORTES PDF (REQUISICIÓN, PAZ Y SALVO, INFORME GERENCIAL)
 # ==============================================================================
@@ -1439,6 +1517,8 @@ defaults_ss = {
     "kpi_filtro": "TODOS",
     "carrito_entrega": [],
     "ultima_acta_docx": None,
+    "cola_actas_sesion": [],
+    "ultimo_aviso_entrega": None,
     "carrito_compra": [],
     "carrito_dev_ok": [],
     "carrito_dev_falt": [],
@@ -1740,12 +1820,54 @@ def _cant_default_prenda(prenda_str):
         return 2
     return 1
 
+def _limpiar_formulario_entrega():
+    """Limpia por completo los campos y checkboxes del formulario de entrega para el siguiente colaborador."""
+    old_nonce = st.session_state.get("ent_form_nonce", 0)
+    prefijos_borrar = (
+        f"ent_nom_{old_nonce}", f"ent_ced_{old_nonce}", f"ent_car_{old_nonce}",
+        f"ent_area_{old_nonce}", f"ent_ciu_{old_nonce}", f"ent_cenco_{old_nonce}",
+        f"ent_mot_{old_nonce}", f"ent_per_{old_nonce}", f"ent_fing_{old_nonce}",
+        f"ent_fent_{old_nonce}", f"ent_resp_{old_nonce}", f"ent_obs_{old_nonce}",
+        f"chk_{old_nonce}_", f"qty_{old_nonce}_", f"cnd_{old_nonce}_"
+    )
+    for k in list(st.session_state.keys()):
+        if k.startswith(prefijos_borrar):
+            del st.session_state[k]
+    st.session_state.prefill_colab = {}
+    st.session_state.ent_form_nonce = old_nonce + 1
+
+def _cb_marcar_acta_descargada(id_acta_target):
+    """Callback al descargar un acta individual: la marca como descargada y mantiene limpio el formulario si no hay un colaborador nuevo digitado."""
+    for ac in st.session_state.get("cola_actas_sesion", []):
+        if ac["id_acta"] == id_acta_target:
+            ac["descargada"] = True
+    cur_nonce = st.session_state.get("ent_form_nonce", 0)
+    nom_actual = str(st.session_state.get(f"ent_nom_{cur_nonce}", "")).strip()
+    ced_actual = str(st.session_state.get(f"ent_ced_{cur_nonce}", "")).strip()
+    # Si el formulario coincidía con el acta recién descargada, limpiarlo también
+    for ac in st.session_state.get("cola_actas_sesion", []):
+        if ac["id_acta"] == id_acta_target and (nom_actual.upper() == ac["nombre"] or ced_actual == ac["cedula"]):
+            _limpiar_formulario_entrega()
+            break
+
+def _cb_marcar_lote_descargado():
+    for ac in st.session_state.get("cola_actas_sesion", []):
+        ac["descargada"] = True
+
 def render_tab_entregas():
     st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta (05_CARTA_ENTREGA_DOTACION.docx)")
-    st.caption("Marca las tallas por artículo con casillas de verificación; el sistema descuenta del stock real y genera el acta oficial ajustada siempre a 1 sola página.")
+    st.caption(
+        "Al generar el acta, el inventario se descuenta inmediatamente y el formulario se limpia para atender al siguiente colaborador. "
+        "Puedes descargar cada acta al instante o adelantar varias actas seguidas e imprimirlas todas juntas desde la bandeja de impresión."
+    )
 
     nonce = st.session_state.get("ent_form_nonce", 0)
     bloquear_neg = (PARAMS.get("BLOQUEAR_STOCK_NEGATIVO", "SI").upper() == "SI")
+
+    # Confirmación visible tras la última entrega registrada
+    if st.session_state.get("ultimo_aviso_entrega"):
+        st.success(st.session_state.ultimo_aviso_entrega)
+        st.session_state.ultimo_aviso_entrega = None
 
     # Puente opcional con Portal de Requerimientos (app_v18.py)
     url_bridge = get_req_bridge_url()
@@ -1766,7 +1888,7 @@ def render_tab_entregas():
                 cb2.write("")
                 if cb2.button("⬇️ Cargar Datos y Marcar Tallas", type="primary", use_container_width=True):
                     r_b = df_bridge.loc[idx_sel]
-                    st.session_state.ent_form_nonce = nonce + 1
+                    _limpiar_formulario_entrega()
                     new_nonce = st.session_state.ent_form_nonce
                     t_cam = str(r_b.get("TALLA_CAMISA", "")).strip().upper()
                     t_pan = str(r_b.get("TALLA_PANTALON", "")).strip().upper()
@@ -1848,7 +1970,6 @@ def render_tab_entregas():
         elif filtro_gen_ent == "Unisex / Otros":
             skus_activos = skus_activos[skus_activos["GENERO"] == "UNISEX"]
 
-        # Construir grupos de artículos (Ej: CAMISA OPERATIVA (HOMBRE), PANTALON OPERATIVO (HOMBRE), BOTAS...)
         skus_activos["_GRUPO"] = skus_activos.apply(
             lambda r: f"{r['PRENDA']}" if str(r["GENERO"]).upper() == "UNISEX" else f"{r['PRENDA']} ({r['GENERO']})",
             axis=1
@@ -1863,7 +1984,6 @@ def render_tab_entregas():
 
         seleccionados_live = []
 
-        # Recorrer cada artículo como un bloque desplegable con checkboxes por talla
         for _, gm in grupos_meta.iterrows():
             g_nombre = gm["_GRUPO"]
             g_icono = _icono_prenda(gm["PRENDA"], gm["CATEGORIA"])
@@ -1874,12 +1994,10 @@ def render_tab_entregas():
                 continue
 
             tot_disp_g = int(df_g["STOCK_NUEVO"].sum() + df_g["STOCK_RECUPERADO"].sum())
-            # Contar cuántas tallas ya están marcadas en este grupo para mostrarlo en el título del desplegable
             marcados_g = sum(1 for sk in df_g["SKU"].tolist() if st.session_state.get(f"chk_{nonce}_{sk}", False))
             badge_g = f" — ✅ {marcados_g} seleccionada(s)" if marcados_g > 0 else f" ({tot_disp_g} disp.)"
 
             with st.expander(f"{g_icono} **{g_nombre}**{badge_g}", expanded=(marcados_g > 0)):
-                # Mostrar tallas en 2 columnas ordenadas cuando hay varias tallas, o 1 columna si es talla única
                 lista_filas = list(df_g.iterrows())
                 n_cols = 2 if len(lista_filas) > 1 else 1
                 cols_grid = st.columns(n_cols)
@@ -1909,7 +2027,6 @@ def render_tab_entregas():
                         )
 
                         if marcado:
-                            # Controles compactos de Cantidad y Condición justo debajo de la talla marcada
                             if stk_n > 0 and stk_r > 0:
                                 sc1, sc2 = st.columns([0.9, 1.1])
                                 cond_i = sc2.selectbox(
@@ -1951,7 +2068,7 @@ def render_tab_entregas():
                                 "costo_unit": 0.0 if cond_i == "RECUPERADO" else float(rt["COSTO_PROMEDIO"])
                             })
 
-        # Resumen en vivo y botón de confirmación
+        # Resumen en vivo y botón de confirmación (actualiza inventario al instante y limpia formulario)
         st.divider()
         st.markdown("**🛒 Resumen de Dotación Seleccionada para el Acta:**")
         if not seleccionados_live:
@@ -1967,7 +2084,7 @@ def render_tab_entregas():
             st.markdown(f"**Total prendas:** `{tot_p}` &nbsp;|&nbsp; **Costo imputado a {cenco_col or 'GENERAL'}:** `{fmt_cop(tot_c)}`")
 
             b1, b2 = st.columns([2.2, 1])
-            if b1.button("✅ Descontar Inventario y Generar Acta (.DOCX)", type="primary", use_container_width=True, key="btn_exec_entrega"):
+            if b1.button("✅ Generar Acta y Descontar Inventario", type="primary", use_container_width=True, key="btn_exec_entrega"):
                 if not nom_col or not ced_col:
                     st.error("El Nombre y la Cédula del colaborador son obligatorios.")
                 else:
@@ -1988,7 +2105,7 @@ def render_tab_entregas():
                             "responsable": resp_ent,
                             "observaciones": obs_ent.strip(),
                             "items": seleccionados_live
-                        }, "⏳ Descontando inventario y generando consecutivo de acta...")
+                        }, "⏳ Descontando inventario en tiempo real y generando acta...")
 
                         id_acta_ok = res["id_acta"]
                         docx_bytes = generar_carta_dotacion_docx({
@@ -2002,89 +2119,186 @@ def render_tab_entregas():
                             "fecha_entrega": f_ent
                         }, seleccionados_live)
 
-                        st.session_state.ultima_acta_docx = {
+                        resumen_items_txt = ", ".join([f"{it['cantidad']}x {it['prenda']} T.{it['talla']}" for it in seleccionados_live])
+                        nueva_acta_obj = {
                             "id_acta": id_acta_ok,
                             "nombre": nom_col,
                             "cedula": ced_col,
+                            "total_prendas": tot_p,
+                            "resumen": resumen_items_txt,
                             "bytes": docx_bytes,
-                            "filename": f"CARTA_ENTREGA_DOTACION_{ced_col}_{id_acta_ok}.docx"
+                            "filename": f"CARTA_ENTREGA_DOTACION_{ced_col}_{id_acta_ok}.docx",
+                            "descargada": False
                         }
-                        st.session_state.prefill_colab = {}
-                        st.session_state.ent_form_nonce = nonce + 1
+                        st.session_state.ultima_acta_docx = nueva_acta_obj
+                        # Agregar al inicio de la bandeja de impresión de esta sesión
+                        st.session_state.cola_actas_sesion.insert(0, nueva_acta_obj)
+
+                        # Limpiar formulario de inmediato y recargar saldos reales de Google Sheets
+                        _limpiar_formulario_entrega()
                         limpiar_cache()
-                        st.success(f"🎉 ¡Entrega registrada con éxito! Acta **{id_acta_ok}** generada (1 página) y stock descontado.")
+                        st.session_state.ultimo_aviso_entrega = (
+                            f"✅ **Inventario actualizado y Acta {id_acta_ok} generada** para **{nom_col}** (CC {ced_col}). "
+                            "El formulario ya quedó limpio: puedes descargarla abajo o continuar generando el siguiente colaborador."
+                        )
                         st.rerun()
                     except Exception as e:
                         st.error(f"❌ No se pudo completar la entrega: {e}")
 
-            if b2.button("🧹 Limpiar Selección", use_container_width=True, key="btn_clr_ent"):
-                st.session_state.prefill_colab = {}
-                st.session_state.ent_form_nonce = nonce + 1
+            if b2.button("🧹 Limpiar Formulario", use_container_width=True, key="btn_clr_ent"):
+                _limpiar_formulario_entrega()
                 st.rerun()
 
-    # Botón de descarga inmediata de la última acta generada
-    if st.session_state.ultima_acta_docx:
-        ua = st.session_state.ultima_acta_docx
-        st.success(f"📄 **Acta lista para imprimir o anexar al expediente de {ua['nombre']}** (`{ua['id_acta']}` — ajustada a 1 página):")
-        st.download_button(
-            label=f"⬇️ Descargar {ua['filename']}",
-            data=ua["bytes"],
-            file_name=ua["filename"],
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            type="primary",
-            use_container_width=True,
-            key="dl_last_acta"
-        )
+    # ==========================================================================
+    # BANDEJA DE ACTAS GENERADAS EN ESTA SESIÓN (DESCARGA INDIVIDUAL O EN LOTE)
+    # ==========================================================================
+    cola_actas = st.session_state.get("cola_actas_sesion", [])
+    if cola_actas:
+        st.divider()
+        pend_imp = sum(1 for a in cola_actas if not a.get("descargada"))
+        st.markdown(f"#### 🖨️ Bandeja de Actas Generadas ({len(cola_actas)} en cola · {pend_imp} pendiente(s) por descargar/imprimir)")
+        st.caption("El stock de estas actas **ya fue descontado**. Puedes seguir generando más actas arriba y al final imprimir todas juntas en un solo clic:")
+
+        # Botones de acción en lote (cuando hay 2 o más actas en la bandeja)
+        if len(cola_actas) >= 2:
+            # Orden cronológico para impresión (primero la primera generada)
+            cola_cron = list(reversed(cola_actas))
+            merged_docx_bytes = combinar_actas_docx([a["bytes"] for a in cola_cron])
+            zip_actas_bytes = empaquetar_actas_zip(cola_cron)
+
+            lb1, lb2, lb3 = st.columns([1.8, 1.4, 0.9])
+            lb1.download_button(
+                label=f"🖨️ Imprimir Todas ({len(cola_actas)}) en 1 Solo Word (.DOCX)",
+                data=merged_docx_bytes,
+                file_name=f"LOTE_ACTAS_DOTACION_{date.today().strftime('%Y%m%d')}_{len(cola_actas)}_personas.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                type="primary",
+                use_container_width=True,
+                on_click=_cb_marcar_lote_descargado,
+                key="dl_lote_merged_docx"
+            )
+            lb2.download_button(
+                label=f"📦 Descargar Todas Separadas (.ZIP)",
+                data=zip_actas_bytes,
+                file_name=f"ACTAS_DOTACION_SEPARADAS_{date.today().strftime('%Y%m%d')}.zip",
+                mime="application/zip",
+                use_container_width=True,
+                on_click=_cb_marcar_lote_descargado,
+                key="dl_lote_zip"
+            )
+            if lb3.button("🧹 Vaciar Bandeja", use_container_width=True, key="btn_vaciar_cola_lote"):
+                st.session_state.cola_actas_sesion = []
+                st.session_state.ultima_acta_docx = None
+                st.rerun()
+        else:
+            # Si solo hay 1 acta en bandeja, mostrar botón para cerrar/vaciar si ya la descargó
+            s1, s2 = st.columns([3.5, 1])
+            if s2.button("🧹 Vaciar Bandeja", use_container_width=True, key="btn_vaciar_cola_1"):
+                st.session_state.cola_actas_sesion = []
+                st.session_state.ultima_acta_docx = None
+                st.rerun()
+
+        # Tarjetas individuales por cada acta en la bandeja
+        for idx_q, ac in enumerate(cola_actas):
+            est_badge = "✅ Descargada" if ac.get("descargada") else "⏳ Pendiente por descargar"
+            with st.container(border=True):
+                q1, q2, q3 = st.columns([2.8, 1.3, 0.45])
+                q1.markdown(
+                    f"**{ac['id_acta']}** — **{ac['nombre']}** (CC: `{ac['cedula']}`) · `{est_badge}`  \n"
+                    f"<span style='font-size:0.84rem; color:#475569;'>{ac['resumen']}</span>",
+                    unsafe_allow_html=True
+                )
+                q2.download_button(
+                    label="⬇️ Descargar (.DOCX)",
+                    data=ac["bytes"],
+                    file_name=ac["filename"],
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    type="primary" if not ac.get("descargada") else "secondary",
+                    use_container_width=True,
+                    on_click=_cb_marcar_acta_descargada,
+                    args=(ac["id_acta"],),
+                    key=f"dl_cola_{ac['id_acta']}"
+                )
+                if q3.button("✖️", key=f"rm_cola_{ac['id_acta']}", help="Quitar de la bandeja (permanece en el historial)"):
+                    st.session_state.cola_actas_sesion = [x for x in st.session_state.cola_actas_sesion if x["id_acta"] != ac["id_acta"]]
+                    st.rerun()
 
     st.divider()
-    st.markdown("#### 🗂️ Historial de Actas de Entrega y Re-impresión")
+    st.markdown("#### 🗂️ Historial Permanente de Actas de Entrega y Re-impresión (Individual o en Lote)")
     if df_act.empty:
         st.info("Aún no se han emitido actas desde el sistema.")
     else:
-        busq_a = st.text_input("Buscar por Cédula, Nombre o ID de Acta:", placeholder="Ej: 1143928... o ACT-2026...", key="busq_actas").strip()
+        busq_a = st.text_input("Buscar por Cédula, Nombre, Fecha o ID de Acta:", placeholder="Ej: 1143928... o ACT-2026... o 2026-12-11", key="busq_actas").strip()
         df_av = df_act.iloc[::-1].copy()
         if busq_a:
             df_av = df_av[
                 df_av["ID_ACTA"].astype(str).str.contains(busq_a, case=False, na=False) |
                 df_av["CEDULA"].astype(str).str.contains(busq_a, case=False, na=False) |
-                df_av["NOMBRE_COLAB"].astype(str).str.contains(busq_a, case=False, na=False)
+                df_av["NOMBRE_COLAB"].astype(str).str.contains(busq_a, case=False, na=False) |
+                df_av["FECHA_ENTREGA"].astype(str).str.contains(busq_a, case=False, na=False)
             ]
         cols_act_v = [c for c in ["ID_ACTA", "FECHA_ENTREGA", "CEDULA", "NOMBRE_COLAB", "CIUDAD", "CLIENTE_CENCO", "MOTIVO_ENTREGA", "TOTAL_PRENDAS", "COSTO_TOTAL", "RESPONSABLE"] if c in df_av.columns]
         st.dataframe(df_av[cols_act_v], use_container_width=True, hide_index=True)
 
         if not df_av.empty:
-            r1, r2 = st.columns([2.2, 1])
-            acta_reimp = r1.selectbox(
-                "Re-descargar copia oficial (.DOCX) de un acta emitida:",
+            actas_reimp_sel = st.multiselect(
+                "Selecciona 1 o varias actas del historial para re-imprimir o descargar en lote:",
                 options=df_av["ID_ACTA"].tolist(),
-                format_func=lambda x: f"{x} — {df_av.loc[df_av['ID_ACTA']==x, 'NOMBRE_COLAB'].values[0]} (CC: {df_av.loc[df_av['ID_ACTA']==x, 'CEDULA'].values[0]})",
-                key="sel_reimp_acta"
+                format_func=lambda x: f"{x} — {df_av.loc[df_av['ID_ACTA']==x, 'NOMBRE_COLAB'].values[0]} (CC: {df_av.loc[df_av['ID_ACTA']==x, 'CEDULA'].values[0]} · {df_av.loc[df_av['ID_ACTA']==x, 'FECHA_ENTREGA'].values[0]})",
+                key="msel_reimp_actas"
             )
-            fila_re = df_av[df_av["ID_ACTA"] == acta_reimp].iloc[0]
-            try:
-                items_re = json.loads(fila_re.get("DETALLE_JSON", "[]") or "[]")
-                bytes_re = generar_carta_dotacion_docx({
-                    "id_acta": fila_re.get("ID_ACTA", ""),
-                    "nombre_colab": fila_re.get("NOMBRE_COLAB", ""),
-                    "cedula": fila_re.get("CEDULA", ""),
-                    "area": fila_re.get("AREA", "OPERATIVA"),
-                    "responsable": fila_re.get("RESPONSABLE", "CAMILO BERRIO"),
-                    "periodo_dotacion": fila_re.get("PERIODO_DOTACION", ""),
-                    "fecha_ingreso": fila_re.get("FECHA_INGRESO", date.today()),
-                    "fecha_entrega": fila_re.get("FECHA_ENTREGA", date.today())
-                }, items_re)
-                r2.write("")
-                r2.write("")
-                r2.download_button(
-                    "⬇️ Re-descargar Acta (.DOCX)",
-                    data=bytes_re,
-                    file_name=f"CARTA_ENTREGA_DOTACION_{fila_re.get('CEDULA','')}_{acta_reimp}.docx",
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    use_container_width=True,
-                    key="btn_dl_reimp"
-                )
-            except Exception as e:
-                r2.warning(f"No se pudo regenerar: {e}")
+            if actas_reimp_sel:
+                try:
+                    generadas_hist = []
+                    for aid in actas_reimp_sel:
+                        fila_re = df_av[df_av["ID_ACTA"] == aid].iloc[0]
+                        items_re = json.loads(fila_re.get("DETALLE_JSON", "[]") or "[]")
+                        b_re = generar_carta_dotacion_docx({
+                            "id_acta": fila_re.get("ID_ACTA", ""),
+                            "nombre_colab": fila_re.get("NOMBRE_COLAB", ""),
+                            "cedula": fila_re.get("CEDULA", ""),
+                            "area": fila_re.get("AREA", "OPERATIVA"),
+                            "responsable": fila_re.get("RESPONSABLE", "CAMILO BERRIO"),
+                            "periodo_dotacion": fila_re.get("PERIODO_DOTACION", ""),
+                            "fecha_ingreso": fila_re.get("FECHA_INGRESO", date.today()),
+                            "fecha_entrega": fila_re.get("FECHA_ENTREGA", date.today())
+                        }, items_re)
+                        generadas_hist.append({
+                            "filename": f"CARTA_ENTREGA_DOTACION_{fila_re.get('CEDULA','')}_{aid}.docx",
+                            "bytes": b_re
+                        })
+
+                    if len(generadas_hist) == 1:
+                        st.download_button(
+                            f"⬇️ Re-descargar {generadas_hist[0]['filename']}",
+                            data=generadas_hist[0]["bytes"],
+                            file_name=generadas_hist[0]["filename"],
+                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            type="primary",
+                            use_container_width=True,
+                            key="btn_dl_reimp_1"
+                        )
+                    else:
+                        h1, h2 = st.columns(2)
+                        h1.download_button(
+                            f"🖨️ Imprimir {len(generadas_hist)} Actas Unidas en 1 Solo Word (.DOCX)",
+                            data=combinar_actas_docx([g["bytes"] for g in generadas_hist]),
+                            file_name=f"REIMPRESION_LOTE_{len(generadas_hist)}_ACTAS_{date.today().strftime('%Y%m%d')}.docx",
+                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            type="primary",
+                            use_container_width=True,
+                            key="btn_dl_reimp_merged"
+                        )
+                        h2.download_button(
+                            f"📦 Descargar {len(generadas_hist)} Actas Separadas (.ZIP)",
+                            data=empaquetar_actas_zip(generadas_hist),
+                            file_name=f"REIMPRESION_ACTAS_{date.today().strftime('%Y%m%d')}.zip",
+                            mime="application/zip",
+                            use_container_width=True,
+                            key="btn_dl_reimp_zip"
+                        )
+                except Exception as e:
+                    st.warning(f"No se pudieron regenerar las actas seleccionadas: {e}")
 
 # ==============================================================================
 # PESTAÑA 3: INGRESOS DE MERCANCÍA Y FACTURAS DE PROVEEDORES
