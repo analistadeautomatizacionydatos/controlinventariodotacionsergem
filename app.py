@@ -544,10 +544,12 @@ def limpiar_cache():
     st.cache_data.clear()
 
 # ==============================================================================
-# GENERADOR DINÁMICO DE ACTA WORD (05_CARTA_ENTREGA_DOTACION.docx — SIEMPRE 1 PÁGINA)
+# GENERADOR DINÁMICO DE ACTA WORD (05_CARTA_ENTREGA_DOTACION.docx)
+# Detección automática de desborde: conserva el diseño amplio original si ya cabe
+# en 1 hoja, y solo ajusta progresivamente lo mínimo necesario si pasaría a 2 hojas.
 # ==============================================================================
-def _set_cell_text_preserve_font(cell, new_text, bold=None, align=None, font_name="Century Gothic", font_size_pt=None, space_before=0, space_after=0):
-    """Reemplaza el texto de una celda preservando el estilo tipográfico corporativo y compactando espaciado."""
+def _set_cell_text_preserve_font(cell, new_text, bold=None, align=None, font_name="Century Gothic", font_size_pt=None):
+    """Reemplaza el texto de una celda preservando el estilo tipográfico corporativo."""
     if not cell.paragraphs:
         p = cell.add_paragraph()
     else:
@@ -555,9 +557,6 @@ def _set_cell_text_preserve_font(cell, new_text, bold=None, align=None, font_nam
         for extra_p in cell.paragraphs[1:]:
             extra_p._element.getparent().remove(extra_p._element)
 
-    p.paragraph_format.space_before = Pt(space_before)
-    p.paragraph_format.space_after = Pt(space_after)
-    p.paragraph_format.line_spacing = 1.05
     if align is not None:
         p.alignment = align
 
@@ -581,7 +580,7 @@ def _set_cell_text_preserve_font(cell, new_text, bold=None, align=None, font_nam
             r0.font.size = Pt(font_size_pt)
 
 def _set_cell_width_xml(cell, inches_val):
-    """Fija el ancho exacto de celda en XML (<w:tcW>) para que Word y LibreOffice no encojan la columna."""
+    """Fija el ancho exacto de celda en XML (<w:tcW>) para evitar saltos de línea innecesarios."""
     twips = int(round(inches_val * 1440))
     tcPr = cell._tc.get_or_add_tcPr()
     for tcW in tcPr.findall(qn("w:tcW")):
@@ -592,7 +591,7 @@ def _set_cell_width_xml(cell, inches_val):
     tcPr.append(tcW)
 
 def _set_table_col_widths_xml(table, widths_inches):
-    """Actualiza tblGrid y tblW + cada celda para garantizar anchos exactos y evitar saltos de línea innecesarios."""
+    """Actualiza tblGrid, tblW y cada celda para garantizar anchos exactos y limpios."""
     tbl = table._tbl
     total_twips = int(round(sum(widths_inches) * 1440))
 
@@ -630,191 +629,287 @@ def _set_row_cant_split(row):
     if trPr.find(qn("w:cantSplit")) is None:
         trPr.append(OxmlElement("w:cantSplit"))
 
-def _compactar_acta_una_pagina(doc, num_items):
-    """
-    Ajusta márgenes, párrafos vacíos redundantes, alturas de fila y tamaños de fuente
-    para garantizar matemáticamente que el acta siempre quepa en 1 sola página Carta.
-    """
-    # Escala adaptativa según cantidad de artículos entregados
-    if num_items <= 5:
-        m_top, m_bot = 0.50, 0.45
-        body_pt, tbl_pt, clause_pt = 10.0, 9.5, 9.0
-        sig_gap_pt = 26
-        tbl_row_pt = 16
-        clause_row_pt = 24
-    elif num_items <= 9:
-        m_top, m_bot = 0.42, 0.38
-        body_pt, tbl_pt, clause_pt = 9.5, 9.0, 8.5
-        sig_gap_pt = 20
-        tbl_row_pt = 14.5
-        clause_row_pt = 20
-    else:
-        m_top, m_bot = 0.35, 0.35
-        body_pt, tbl_pt, clause_pt = 9.0, 8.0, 8.0
-        sig_gap_pt = 14
-        tbl_row_pt = 13
-        clause_row_pt = 18
+def _estimar_altura_p_pt(p_el, default_font_pt=11.0, default_after_pt=8.0, col_width_in=6.14):
+    """Estima la altura real en puntos de un párrafo Word (<w:p>) calibrada contra docDefaults."""
+    font_pt = default_font_pt
+    for sz in p_el.findall(".//" + qn("w:sz")):
+        v = sz.get(qn("w:val"))
+        if v and v.isdigit():
+            font_pt = int(v) / 2.0
+            break
 
-    # 1. Configurar hoja Carta y márgenes equilibrados
-    for sec in doc.sections:
-        sec.page_width = Inches(8.5)
-        sec.page_height = Inches(11.0)
-        sec.top_margin = Inches(m_top)
-        sec.bottom_margin = Inches(m_bot)
-        sec.left_margin = Inches(0.70)
-        sec.right_margin = Inches(0.70)
-        sec.header_distance = Inches(0.25)
-        sec.footer_distance = Inches(0.25)
+    sb_pt = 0.0
+    sa_pt = default_after_pt
+    line_mult = 1.08
+    exact_line_pt = None
 
-    # 2. Eliminar párrafos vacíos sobrantes del cuerpo (los que empujan la firma a la página 2)
-    body = doc.element.body
-    children = list(body)
-    for child in children:
+    pPr = p_el.find(qn("w:pPr"))
+    if pPr is not None:
+        sp = pPr.find(qn("w:spacing"))
+        if sp is not None:
+            if sp.get(qn("w:before")) is not None:
+                sb_pt = int(sp.get(qn("w:before"))) / 20.0
+            if sp.get(qn("w:after")) is not None:
+                sa_pt = int(sp.get(qn("w:after"))) / 20.0
+            if sp.get(qn("w:line")) is not None:
+                lv = int(sp.get(qn("w:line")))
+                lrule = sp.get(qn("w:lineRule"), "auto")
+                if lrule == "exact":
+                    exact_line_pt = lv / 20.0
+                else:
+                    line_mult = lv / 240.0
+
+    txt_parts = []
+    for r in p_el.findall("./" + qn("w:r")):
+        for sub in r:
+            st_tag = sub.tag.split("}")[-1]
+            if st_tag == "t" and sub.text:
+                txt_parts.append(sub.text)
+            elif st_tag == "br" and sub.get(qn("w:type")) != "page":
+                txt_parts.append("\n")
+    txt = "".join(txt_parts)
+
+    chars_per_line = max(18, int((col_width_in * 72.0) / (font_pt * 0.56)))
+    n_lines = 0
+    for seg in txt.split("\n"):
+        if not seg.strip():
+            n_lines += 1
+        else:
+            n_lines += max(1, math.ceil(len(seg) / chars_per_line))
+    n_lines = max(1, n_lines)
+
+    line_h = exact_line_pt if exact_line_pt is not None else (font_pt * 1.14 * line_mult)
+    return sb_pt + sa_pt + (n_lines * line_h)
+
+def _estimar_altura_acta_pt(doc):
+    """
+    Calcula la altura vertical estimada (en puntos) del acta completa y la compara
+    contra la altura útil de 1 página tamaño Carta (con colchón de seguridad de 34pt).
+    """
+    sec = doc.sections[0]
+    usable_h_pt = (sec.page_height.inches - sec.top_margin.inches - sec.bottom_margin.inches) * 72.0
+    usable_w_in = sec.page_width.inches - sec.left_margin.inches - sec.right_margin.inches
+
+    total_h = 0.0
+    tbl_idx = 0
+    for child in doc.element.body:
         tag = child.tag.split("}")[-1]
         if tag == "p":
+            total_h += _estimar_altura_p_pt(child, default_font_pt=11.0, default_after_pt=8.0, col_width_in=usable_w_in)
+        elif tag == "tbl":
+            t = doc.tables[tbl_idx]
+            tbl_idx += 1
+            if tbl_idx == 1:
+                # Tabla 0 (encabezado con logo fusionado verticalmente)
+                total_h += 58.0
+                continue
+            for row in t.rows:
+                row_min_h = row.height.pt if row.height else 16.0
+                max_cell_h = 0.0
+                seen_tcs = set()
+                for cell in row.cells:
+                    if id(cell._tc) in seen_tcs:
+                        continue
+                    seen_tcs.add(id(cell._tc))
+                    cw_in = cell.width.inches if cell.width else (usable_w_in / max(1, len(row.cells)))
+                    ch = 3.0
+                    for p in cell.paragraphs:
+                        ch += _estimar_altura_p_pt(p._element, default_font_pt=10.5, default_after_pt=0.0, col_width_in=max(0.8, cw_in - 0.14))
+                    if ch > max_cell_h:
+                        max_cell_h = ch
+                total_h += max(row_min_h, max_cell_h)
+
+    safe_limit = usable_h_pt - 34.0
+    return total_h, usable_h_pt, safe_limit
+
+def _quitar_parrafos_vacios_finales(doc):
+    """Elimina párrafos vacíos al final del acta (después de C.C.) que generan una 2ª página en blanco."""
+    body = doc.element.body
+    for child in reversed(list(body)):
+        tag = child.tag.split("}")[-1]
+        if tag == "sectPr":
+            continue
+        if tag == "p":
             txt = "".join(child.itertext()).strip()
-            has_drawing = (
-                child.find(".//" + qn("w:drawing")) is not None or
-                child.find(".//" + qn("w:pict")) is not None or
-                child.find(".//" + qn("w:object")) is not None
-            )
-            if not txt and not has_drawing:
+            has_img = (child.find(".//" + qn("w:drawing")) is not None or child.find(".//" + qn("w:pict")) is not None)
+            if not txt and not has_img:
                 body.remove(child)
+                continue
+        break
 
-    # 3. Estilizar y compactar espaciado de los párrafos reales del cuerpo
-    for p in doc.paragraphs:
-        txt = p.text.strip()
-        # Quitar saltos de línea iniciales (ej. "\n{{NOMBRE}}")
-        if p.runs and p.runs[0].text.startswith("\n"):
-            p.runs[0].text = p.runs[0].text.lstrip("\n")
+def _encontrar_parrafos_vacios_entre_t3_y_firma(doc):
+    """Localiza los párrafos vacíos ubicados entre la Tabla 3 (cláusulas) y 'TRABAJADOR'."""
+    body = doc.element.body
+    vacios = []
+    tbl_count = 0
+    en_zona = False
+    for child in list(body):
+        tag = child.tag.split("}")[-1]
+        if tag == "tbl":
+            tbl_count += 1
+            if tbl_count == 4:
+                en_zona = True
+            continue
+        if en_zona and tag == "p":
+            txt = "".join(child.itertext()).strip()
+            if txt:
+                break
+            vacios.append(child)
+    return vacios
 
-        pf = p.paragraph_format
-        pf.line_spacing = 1.08
-        pf.space_before = Pt(2)
-        pf.space_after = Pt(2)
+def _ajustar_acta_si_supera_una_pagina(doc):
+    """
+    Detecta si el acta terminaría generándose en 2 hojas.
+    - Si YA cabe en 1 hoja con el diseño original, NO la comprime ni la amontona.
+    - Solo si detecta desborde a la 2ª hoja, aplica recortes suaves y progresivos
+      (deteniéndose apenas cabe cómodamente en 1 sola hoja).
+    """
+    _quitar_parrafos_vacios_finales(doc)
 
-        if txt.startswith("Señor"):
-            pf.space_before = Pt(8)
-            pf.space_after = Pt(1)
-        elif txt.startswith("REF."):
-            pf.space_before = Pt(6)
-            pf.space_after = Pt(6)
-        elif txt == "TRABAJADOR":
-            pf.space_before = Pt(14 if num_items <= 6 else 8)
-            pf.space_after = Pt(2)
-            pf.keep_with_next = True
-        elif "____" in txt:
-            pf.space_before = Pt(sig_gap_pt)
-            pf.space_after = Pt(2)
-            pf.keep_with_next = True
-        elif txt.startswith("C.C."):
-            pf.space_before = Pt(1)
-            pf.space_after = Pt(2)
-
-        for r in p.runs:
-            if not r.font.name:
-                r.font.name = "Century Gothic"
-            r.font.size = Pt(body_pt)
-
-    # 4. Ajustar alturas y tipografía de las tablas
-    if len(doc.tables) >= 1:
-        t0 = doc.tables[0]
-        t0.alignment = WD_TABLE_ALIGNMENT.CENTER
-        for r in t0.rows:
-            _set_row_cant_split(r)
-
-    if len(doc.tables) >= 2:
-        t1 = doc.tables[1]
-        t1.alignment = WD_TABLE_ALIGNMENT.CENTER
-        _set_table_col_widths_xml(t1, [3.25, 3.25])
-        for r in t1.rows:
-            r.height = Pt(28)
-            r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
-            _set_row_cant_split(r)
-            for cell in r.cells:
-                for p in cell.paragraphs:
-                    p.paragraph_format.space_before = Pt(1)
-                    p.paragraph_format.space_after = Pt(1)
-                    p.paragraph_format.line_spacing = 1.05
-                    for run in p.runs:
-                        run.font.size = Pt(body_pt)
-
+    # Asegurar ancho suficiente en Tabla 2 para que cada artículo ocupe 1 solo renglón limpio
     if len(doc.tables) >= 3:
         t2 = doc.tables[2]
         t2.alignment = WD_TABLE_ALIGNMENT.CENTER
-        # Anchos amplios para que el nombre de la prenda NUNCA se parta en 3 líneas
-        _set_table_col_widths_xml(t2, [4.10, 1.20, 1.20])
-        for ri, r in enumerate(t2.rows):
-            r.height = Pt(tbl_row_pt + (2 if ri == 0 else 0))
-            r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        _set_table_col_widths_xml(t2, [3.90, 1.05, 1.05])
+        for r in t2.rows:
             _set_row_cant_split(r)
-            for cell in r.cells:
-                for p in cell.paragraphs:
-                    p.paragraph_format.space_before = Pt(1)
-                    p.paragraph_format.space_after = Pt(1)
-                    p.paragraph_format.line_spacing = 1.02
-                    for run in p.runs:
-                        run.font.name = "Century Gothic"
-                        run.font.size = Pt(tbl_pt)
-
     if len(doc.tables) >= 4:
         t3 = doc.tables[3]
         t3.alignment = WD_TABLE_ALIGNMENT.CENTER
-        _set_table_col_widths_xml(t3, [6.50])
-        for ri, r in enumerate(t3.rows):
-            r.height = Pt(16 if ri == 0 else clause_row_pt)
-            r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        for r in t3.rows:
             _set_row_cant_split(r)
+
+    for p in doc.paragraphs:
+        t_p = p.text.strip()
+        if t_p == "TRABAJADOR" or "____" in t_p:
+            p.paragraph_format.keep_with_next = True
+
+    est_h, usable_h, safe_lim = _estimar_altura_acta_pt(doc)
+    if est_h <= safe_lim:
+        return
+
+    # PASO 1 (Suave): Recortar uno a uno los 6 espacios vacíos sobrantes antes de TRABAJADOR (deja mínimo 2)
+    vacios_firma = _encontrar_parrafos_vacios_entre_t3_y_firma(doc)
+    while len(vacios_firma) > 2 and est_h > safe_lim:
+        el_rm = vacios_firma.pop()
+        el_rm.getparent().remove(el_rm)
+        est_h, usable_h, safe_lim = _estimar_altura_acta_pt(doc)
+    if est_h <= safe_lim:
+        return
+
+    # PASO 2 (Moderado): Relajar ligeramente márgenes (0.98" -> 0.76") y limpiar línea vacía interna de Tabla 3
+    for sec in doc.sections:
+        sec.top_margin = Inches(0.76)
+        sec.bottom_margin = Inches(0.70)
+        sec.left_margin = Inches(1.00)
+        sec.right_margin = Inches(1.00)
+
+    if len(doc.tables) >= 4:
+        t3 = doc.tables[3]
+        for ri, r in enumerate(t3.rows):
+            if ri >= 1:
+                r.height = Pt(36)
+                r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
             for cell in r.cells:
-                # Quitar párrafos vacíos internos de la celda de cláusula
-                non_empty = [p for p in cell.paragraphs if p.text.strip()]
-                if non_empty:
+                if any(p.text.strip() for p in cell.paragraphs):
                     for p in list(cell.paragraphs):
                         if not p.text.strip():
                             p._element.getparent().remove(p._element)
                 for p in cell.paragraphs:
                     p.paragraph_format.space_before = Pt(2)
                     p.paragraph_format.space_after = Pt(2)
-                    p.paragraph_format.line_spacing = 1.05
-                    for run in p.runs:
-                        run.font.name = "Century Gothic"
-                        run.font.size = Pt(clause_pt)
 
-    # Pequeño respiro entre Tabla 0 y Tabla 1, y entre Tabla 2 y Tabla 3 (sin crear líneas gigantes)
-    try:
-        if len(doc.tables) >= 2:
-            p_sp1 = OxmlElement("w:p")
-            pPr1 = OxmlElement("w:pPr")
-            sp1 = OxmlElement("w:spacing")
-            sp1.set(qn("w:before"), "0")
-            sp1.set(qn("w:after"), "60")
-            sp1.set(qn("w:line"), "100")
-            sp1.set(qn("w:lineRule"), "exact")
-            pPr1.append(sp1)
-            p_sp1.append(pPr1)
-            doc.tables[1]._tbl.addprevious(p_sp1)
+    est_h, usable_h, safe_lim = _estimar_altura_acta_pt(doc)
+    if est_h <= safe_lim:
+        return
 
+    # PASO 3 (Solo si hay ~9-13 artículos): Dejar 1 espacio antes de firma, márgenes 0.58" y tabla 10pt
+    while len(vacios_firma) > 1 and est_h > safe_lim:
+        el_rm = vacios_firma.pop()
+        el_rm.getparent().remove(el_rm)
+        est_h, usable_h, safe_lim = _estimar_altura_acta_pt(doc)
+
+    if est_h > safe_lim:
+        for sec in doc.sections:
+            sec.top_margin = Inches(0.58)
+            sec.bottom_margin = Inches(0.55)
+            sec.left_margin = Inches(0.85)
+            sec.right_margin = Inches(0.85)
+        if len(doc.tables) >= 3:
+            for r in doc.tables[2].rows:
+                r.height = Pt(14)
+                r.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+                for cell in r.cells:
+                    for p in cell.paragraphs:
+                        p.paragraph_format.space_before = Pt(0)
+                        p.paragraph_format.space_after = Pt(0)
+                        for run in p.runs:
+                            run.font.size = Pt(10.0)
         if len(doc.tables) >= 4:
-            p_sp2 = OxmlElement("w:p")
-            pPr2 = OxmlElement("w:pPr")
-            sp2 = OxmlElement("w:spacing")
-            sp2.set(qn("w:before"), "0")
-            sp2.set(qn("w:after"), "80")
-            sp2.set(qn("w:line"), "120")
-            sp2.set(qn("w:lineRule"), "exact")
-            pPr2.append(sp2)
-            p_sp2.append(pPr2)
-            doc.tables[3]._tbl.addprevious(p_sp2)
-    except Exception:
-        pass
+            for ri, r in enumerate(doc.tables[3].rows):
+                if ri >= 1:
+                    r.height = Pt(28)
+                for cell in r.cells:
+                    for p in cell.paragraphs:
+                        for run in p.runs:
+                            run.font.size = Pt(9.5)
+        for p in doc.paragraphs:
+            if not p.text.strip():
+                p.paragraph_format.space_after = Pt(2)
+            else:
+                p.paragraph_format.space_after = Pt(4)
+                for run in p.runs:
+                    run.font.size = Pt(10.0)
+        est_h, usable_h, safe_lim = _estimar_altura_acta_pt(doc)
+
+    if est_h <= safe_lim:
+        return
+
+    # PASO 4 (Solo listas muy largas de 14+ artículos): Compactación final garantizada a 1 hoja
+    for sec in doc.sections:
+        sec.top_margin = Inches(0.42)
+        sec.bottom_margin = Inches(0.40)
+        sec.left_margin = Inches(0.70)
+        sec.right_margin = Inches(0.70)
+    for el_rm in vacios_firma:
+        if el_rm.getparent() is not None:
+            el_rm.getparent().remove(el_rm)
+    for p in doc.paragraphs:
+        txt = p.text.strip()
+        if not txt:
+            p.paragraph_format.space_before = Pt(0)
+            p.paragraph_format.space_after = Pt(0)
+            for run in p.runs:
+                run.font.size = Pt(5.0)
+        else:
+            p.paragraph_format.space_before = Pt(8 if txt == "TRABAJADOR" else (16 if "____" in txt else 1))
+            p.paragraph_format.space_after = Pt(2)
+            for run in p.runs:
+                run.font.size = Pt(9.0)
+    if len(doc.tables) >= 3:
+        for r in doc.tables[2].rows:
+            r.height = Pt(12.5)
+            for cell in r.cells:
+                for p in cell.paragraphs:
+                    for run in p.runs:
+                        run.font.size = Pt(8.5)
+    if len(doc.tables) >= 4:
+        for ri, r in enumerate(doc.tables[3].rows):
+            if ri >= 1:
+                r.height = Pt(22)
+            for cell in r.cells:
+                for p in cell.paragraphs:
+                    for run in p.runs:
+                        run.font.size = Pt(8.5)
 
 def generar_carta_dotacion_docx(datos_acta, items_entregados):
     """
     Genera el documento Word oficial a partir de 05_CARTA_ENTREGA_DOTACION.docx:
-    - Mantiene intacto el logo corporativo, tipografía Century Gothic y cláusulas legales.
+    - Mantiene intacto el logo corporativo, tipografía Century Gothic, márgenes y espaciado natural.
     - Actualiza dinámicamente Periodo, Área, Responsable, Fechas, Nombre, Cédula y Consecutivo.
     - Construye filas dinámicas en la Tabla 2 con las prendas reales descontadas del inventario.
-    - Ajusta márgenes, anchos y espaciado automáticamente para caber SIEMPRE en 1 sola página Carta.
+    - Detecta automáticamente si el acta superaría 1 página y, solo en ese caso, la ajusta
+      progresivamente para que quepa holgadamente en 1 sola hoja Carta.
     """
     ruta_pl = obtener_ruta_plantilla_acta()
     if not ruta_pl:
@@ -836,7 +931,7 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
         t0 = doc.tables[0]
         try:
             if len(t0.rows) >= 2 and len(t0.columns) >= 4:
-                _set_cell_text_preserve_font(t0.rows[1].cells[1], periodo, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER, font_size_pt=9)
+                _set_cell_text_preserve_font(t0.rows[1].cells[1], periodo, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER)
                 c_area = t0.rows[1].cells[2]
                 if len(c_area.paragraphs) >= 2:
                     p_val = c_area.paragraphs[1]
@@ -858,7 +953,7 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
         except Exception:
             pass
 
-    # 2. Tabla de Fechas (Tabla 1) y reemplazos globales de marcadores
+    # 2. Tabla de Fechas (Tabla 1) y reemplazos globales de marcadores preservando saltos de línea originales
     reemplazos = {
         "{{NOMBRE}}": nombre,
         "{{CEDULA}}": cedula,
@@ -867,17 +962,30 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
     }
 
     def proc_p(p):
+        # Primero intentar reemplazo directo dentro de cada run (preserva intacto el \n inicial y el formato)
+        reemplazado_en_run = False
+        for r in p.runs:
+            rtxt = r.text
+            mod = False
+            for k, v in reemplazos.items():
+                if k in rtxt:
+                    rtxt = rtxt.replace(k, v)
+                    mod = True
+            if mod:
+                r.text = rtxt
+                reemplazado_en_run = True
+
         txt = p.text
-        cambio = False
+        cambio_fallback = False
         for k, v in reemplazos.items():
             if k in txt:
                 txt = txt.replace(k, v)
-                cambio = True
+                cambio_fallback = True
         if id_acta and "REF. ENTREGA DOTACIÓN" in txt and id_acta not in txt:
             txt = f"REF. ENTREGA DOTACIÓN — ACTA N.° {id_acta}"
-            cambio = True
-        if cambio:
-            txt = txt.lstrip("\n")
+            cambio_fallback = True
+
+        if cambio_fallback:
             if p.runs:
                 ref_run = next((r for r in p.runs if r.font.name), p.runs[0])
                 f_name = ref_run.font.name or "Century Gothic"
@@ -930,30 +1038,40 @@ def generar_carta_dotacion_docx(datos_acta, items_entregados):
                 _set_cell_text_preserve_font(row_obj.cells[1], talla_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
                 _set_cell_text_preserve_font(row_obj.cells[2], cant_lbl, align=WD_ALIGN_PARAGRAPH.CENTER)
 
-    # 4. Ajuste automático garantizado a 1 sola página
-    _compactar_acta_una_pagina(doc, len(items_entregados))
+    # 4. Detectar si desborda a 2 hojas y ajustar solo lo mínimo necesario para que quede en 1 hoja
+    _ajustar_acta_si_supera_una_pagina(doc)
 
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
 
 def combinar_actas_docx(lista_bytes):
-    """Combina múltiples actas .docx basadas en la misma plantilla en un solo Word (1 página por colaborador) para imprimir en lote."""
+    """
+    Combina múltiples actas .docx basadas en la misma plantilla en un solo Word (1 página por colaborador).
+    Conserva los márgenes amplios naturales del lote (usa el menor margen requerido entre las actas incluidas
+    solo si alguna acta extensa necesitó reducir margen para mantenerse en 1 página).
+    """
     if not lista_bytes:
         return b""
     if len(lista_bytes) == 1:
         return lista_bytes[0]
 
-    base_doc = docx.Document(io.BytesIO(lista_bytes[0]))
+    docs = [docx.Document(io.BytesIO(b)) for b in lista_bytes]
+    base_doc = docs[0]
     base_body = base_doc.element.body
     sectPr = base_body.find(qn("w:sectPr"))
 
-    # Márgenes uniformes compactos para garantizar 1 página por cada acta del lote
+    # Respetar los márgenes originales/naturales del lote sin aplastar a 0.40" innecesariamente
+    min_top = min(d.sections[0].top_margin for d in docs)
+    min_bot = min(d.sections[0].bottom_margin for d in docs)
+    min_left = min(d.sections[0].left_margin for d in docs)
+    min_right = min(d.sections[0].right_margin for d in docs)
     for sec in base_doc.sections:
-        sec.top_margin = Inches(0.42)
-        sec.bottom_margin = Inches(0.40)
+        sec.top_margin = min_top
+        sec.bottom_margin = min_bot
+        sec.left_margin = min_left
+        sec.right_margin = min_right
 
-    # Asegurar IDs únicos de imágenes (docPr) para evitar advertencias de Word al repetir el logo
     max_docpr_id = 100
     for el in base_body.iter():
         if el.tag.endswith("}docPr"):
@@ -964,10 +1082,8 @@ def combinar_actas_docx(lista_bytes):
             except Exception:
                 pass
 
-    for next_b in lista_bytes[1:]:
-        next_doc = docx.Document(io.BytesIO(next_b))
-
-        # Salto de página limpio antes de la siguiente acta
+    for next_doc in docs[1:]:
+        # Salto de página limpio de altura mínima (1pt) para no desplazar hacia abajo el encabezado siguiente
         p_brk = OxmlElement("w:p")
         pPr = OxmlElement("w:pPr")
         sp = OxmlElement("w:spacing")
@@ -978,6 +1094,11 @@ def combinar_actas_docx(lista_bytes):
         pPr.append(sp)
         p_brk.append(pPr)
         r_brk = OxmlElement("w:r")
+        rPr = OxmlElement("w:rPr")
+        sz = OxmlElement("w:sz")
+        sz.set(qn("w:val"), "2")
+        rPr.append(sz)
+        r_brk.append(rPr)
         br = OxmlElement("w:br")
         br.set(qn("w:type"), "page")
         r_brk.append(br)
