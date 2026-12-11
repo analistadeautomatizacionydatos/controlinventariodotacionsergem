@@ -1524,7 +1524,12 @@ defaults_ss = {
     "carrito_dev_falt": [],
     "ultimo_paz_salvo_pdf": None,
     "prefill_colab": {},
-    "ent_form_nonce": 0
+    "ent_form_nonce": 0,
+    "com_form_nonce": 0,
+    "ultimo_aviso_compra": None,
+    "dev_form_nonce": 0,
+    "ultimo_aviso_dev": None,
+    "dev_prefill": {}
 }
 for k, v in defaults_ss.items():
     if k not in st.session_state:
@@ -1554,7 +1559,7 @@ if st.session_state.inv_user is None:
         </div>
         """, unsafe_allow_html=True)
         with st.form("login_inv_form"):
-            u_in = st.text_input("Usuario", placeholder="digite su usuario").strip().lower()
+            u_in = st.text_input("Usuario", placeholder="Ej: juan.camilo / don.jose / admin").strip().lower()
             p_in = st.text_input("PIN / Contraseña", type="password", placeholder="••••")
             if st.form_submit_button("Ingresar al Sistema", type="primary", use_container_width=True):
                 if u_in in usuarios_activos and str(p_in).strip() == str(usuarios_activos[u_in]["pin"]).strip():
@@ -1855,7 +1860,7 @@ def _cb_marcar_lote_descargado():
         ac["descargada"] = True
 
 def render_tab_entregas():
-    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta.")
+    st.subheader("📦 Entrega de Dotación y Generador Oficial de Acta (05_CARTA_ENTREGA_DOTACION.docx)")
     st.caption(
         "Al generar el acta, el inventario se descuenta inmediatamente y el formulario se limpia para atender al siguiente colaborador. "
         "Puedes descargar cada acta al instante o adelantar varias actas seguidas e imprimirlas todas juntas desde la bandeja de impresión."
@@ -2303,81 +2308,215 @@ def render_tab_entregas():
 # ==============================================================================
 # PESTAÑA 3: INGRESOS DE MERCANCÍA Y FACTURAS DE PROVEEDORES
 # ==============================================================================
+def _preparar_grupos_skus(df_base, filtro_gen="Todos"):
+    """Filtra por género y agrupa SKUs por artículo con el mismo orden corporativo de Entregas."""
+    df_f = df_base.copy()
+    if filtro_gen == "Hombre":
+        df_f = df_f[df_f["GENERO"].isin(["HOMBRE", "UNISEX"])]
+    elif filtro_gen == "Mujer":
+        df_f = df_f[df_f["GENERO"].isin(["MUJER", "UNISEX"])]
+    elif filtro_gen == "Unisex / Otros":
+        df_f = df_f[df_f["GENERO"] == "UNISEX"]
+
+    df_f["_GRUPO"] = df_f.apply(
+        lambda r: f"{r['PRENDA']}" if str(r["GENERO"]).upper() == "UNISEX" else f"{r['PRENDA']} ({r['GENERO']})",
+        axis=1
+    )
+    df_f["_ORDEN"] = df_f.apply(lambda r: _orden_grupo_prenda(r["PRENDA"], r["GENERO"]), axis=1)
+    grupos_meta = (
+        df_f[["_GRUPO", "PRENDA", "GENERO", "CATEGORIA", "_ORDEN"]]
+        .drop_duplicates(subset=["_GRUPO"])
+        .sort_values(by=["_ORDEN", "_GRUPO"])
+    )
+    return df_f, grupos_meta
+
+def _limpiar_formulario_compra():
+    old_n = st.session_state.get("com_form_nonce", 0)
+    prefijos = (
+        f"com_prov_{old_n}", f"com_prov_otro_{old_n}", f"com_nit_otro_{old_n}",
+        f"com_nit_sel_{old_n}", f"com_tdoc_{old_n}", f"com_nfac_{old_n}",
+        f"com_frec_{old_n}", f"com_req_asoc_{old_n}", f"com_iva_{old_n}",
+        f"com_file_{old_n}", f"com_obs_{old_n}",
+        f"cchk_{old_n}_", f"cqty_{old_n}_", f"ccst_{old_n}_", f"cuni_{old_n}_"
+    )
+    for k in list(st.session_state.keys()):
+        if k.startswith(prefijos):
+            del st.session_state[k]
+    st.session_state.carrito_compra = []
+    st.session_state.com_form_nonce = old_n + 1
+
+def _limpiar_formulario_devolucion():
+    old_n = st.session_state.get("dev_form_nonce", 0)
+    prefijos = (
+        f"dev_ced_{old_n}", f"dev_nom_{old_n}", f"dev_ciu_{old_n}",
+        f"dev_mot_{old_n}", f"dev_fec_{old_n}", f"dev_obs_{old_n}",
+        f"dok_chk_{old_n}_", f"dok_qty_{old_n}_", f"dok_dst_{old_n}_", f"dok_fis_{old_n}_",
+        f"dfa_chk_{old_n}_", f"dfa_qty_{old_n}_", f"dfa_val_{old_n}_"
+    )
+    for k in list(st.session_state.keys()):
+        if k.startswith(prefijos):
+            del st.session_state[k]
+    st.session_state.carrito_dev_ok = []
+    st.session_state.carrito_dev_falt = []
+    st.session_state.dev_prefill = {}
+    st.session_state.dev_form_nonce = old_n + 1
+
 def render_tab_compras():
     st.subheader("🚚 Ingreso de Mercancía por Factura / Remisión de Proveedor")
-    st.caption("Actualiza existencias, recalcula automáticamente el Costo Promedio Ponderado (CPP), cruza contra Requisiciones y respalda la factura en Google Drive.")
+    st.caption(
+        "Marca las tallas recibidas por artículo con casillas de verificación. Al registrar, el sistema suma existencias, "
+        "recalcula automáticamente el Costo Promedio Ponderado (CPP), cruza contra Requisiciones y respalda la factura en Google Drive."
+    )
 
-    col_c1, col_c2 = st.columns([1.2, 1.4], gap="large")
+    cnonce = st.session_state.get("com_form_nonce", 0)
+
+    if st.session_state.get("ultimo_aviso_compra"):
+        st.success(st.session_state.ultimo_aviso_compra)
+        st.session_state.ultimo_aviso_compra = None
+
+    col_c1, col_c2 = st.columns([1.1, 1.5], gap="large")
     with col_c1:
         st.markdown("#### 1️⃣ Datos de la Factura / Remisión")
         prov_lista = df_prv["RAZON_SOCIAL"].tolist() if (not df_prv.empty and "RAZON_SOCIAL" in df_prv.columns) else ["PROVEEDOR GENERAL"]
-        prov_sel = st.selectbox("Proveedor *", prov_lista + ["Otro (escribir abajo)"], key="com_prov")
+        prov_sel = st.selectbox("Proveedor *", prov_lista + ["Otro (escribir abajo)"], key=f"com_prov_{cnonce}")
         nit_def = ""
         if prov_sel == "Otro (escribir abajo)":
-            prov_final = st.text_input("Nombre del Proveedor *", key="com_prov_otro").strip().upper()
-            nit_final = st.text_input("NIT del Proveedor", key="com_nit_otro").strip()
+            prov_final = st.text_input("Nombre del Proveedor *", key=f"com_prov_otro_{cnonce}").strip().upper()
+            nit_final = st.text_input("NIT del Proveedor", key=f"com_nit_otro_{cnonce}").strip()
         else:
             prov_final = prov_sel
             if not df_prv.empty and "NIT" in df_prv.columns:
                 m_p = df_prv[df_prv["RAZON_SOCIAL"] == prov_sel]
                 nit_def = str(m_p.iloc[0]["NIT"]) if not m_p.empty else ""
-            nit_final = st.text_input("NIT del Proveedor", value=nit_def, key="com_nit_sel").strip()
+            nit_final = st.text_input("NIT del Proveedor", value=nit_def, key=f"com_nit_sel_{cnonce}").strip()
 
         d1, d2 = st.columns(2)
-        tipo_doc = d1.selectbox("Tipo de Documento", ["Factura Electrónica", "Remisión de Proveedor", "Cuenta de Cobro", "Otro"], key="com_tdoc")
-        num_fac = d2.text_input("Número de Factura / Remisión *", placeholder="Ej: FE-4582", key="com_nfac").strip().upper()
+        tipo_doc = d1.selectbox("Tipo de Documento", ["Factura Electrónica", "Remisión de Proveedor", "Cuenta de Cobro", "Otro"], key=f"com_tdoc_{cnonce}")
+        num_fac = d2.text_input("Número de Factura / Remisión *", placeholder="Ej: FE-4582", key=f"com_nfac_{cnonce}").strip().upper()
 
         d3, d4 = st.columns(2)
-        f_rec = d3.date_input("Fecha de Recepción", value=date.today(), key="com_frec")
+        f_rec = d3.date_input("Fecha de Recepción", value=date.today(), key=f"com_frec_{cnonce}")
         reqs_ab = ["(Sin requisición asociada)"]
         if not df_req.empty and "ESTADO" in df_req.columns:
             ra = df_req[df_req["ESTADO"].isin(["APROBADA", "RECIBIDA PARCIAL", "PENDIENTE APROBACION"])]
             reqs_ab += ra["ID_REQ_COMPRA"].tolist()
-        req_asoc = d4.selectbox("Asociar a Requisición (opcional)", reqs_ab, key="com_req_asoc")
+        req_asoc = d4.selectbox("Asociar a Requisición (opcional)", reqs_ab, key=f"com_req_asoc_{cnonce}")
 
-        iva_pct = st.selectbox("IVA aplicado a la factura", [19, 0, 5], format_func=lambda x: f"{x}% IVA", key="com_iva")
-        soporte_up = st.file_uploader("📎 Adjuntar PDF o Foto de Factura/Remisión (se guarda en Drive)", type=["pdf", "jpg", "jpeg", "png"], key="com_file")
-        obs_com = st.text_input("Observaciones de recepción", placeholder="Ej: Llegó pedido parcial, faltan botas talla 40...", key="com_obs")
+        iva_pct = st.selectbox("IVA aplicado a la factura", [19, 0, 5], format_func=lambda x: f"{x}% IVA", key=f"com_iva_{cnonce}")
+        soporte_up = st.file_uploader("📎 Adjuntar PDF o Foto de Factura/Remisión (se guarda en Drive)", type=["pdf", "jpg", "jpeg", "png"], key=f"com_file_{cnonce}")
+        obs_com = st.text_input("Observaciones de recepción", placeholder="Ej: Llegó pedido parcial, faltan botas talla 40...", key=f"com_obs_{cnonce}")
 
     with col_c2:
-        st.markdown("#### 2️⃣ Detalle de Prendas Recibidas y Costos")
-        skus_all = df_sku.copy()
-        skus_all["LABEL"] = skus_all.apply(lambda r: f"{r['SKU']} | {r['PRENDA']} ({r['GENERO']}) Talla {r['TALLA']} · CPP: {fmt_cop(r['COSTO_PROMEDIO'])}", axis=1)
-        sku_c = st.selectbox("Prenda recibida:", skus_all["SKU"].tolist(), format_func=lambda s: skus_all.loc[skus_all["SKU"]==s, "LABEL"].values[0], key="com_sku_sel")
-        r_sc = skus_all[skus_all["SKU"] == sku_c].iloc[0]
-        ult_c = float(r_sc["ULTIMO_COSTO"] if r_sc["ULTIMO_COSTO"] > 0 else r_sc["COSTO_PROMEDIO"])
+        st.markdown("#### 2️⃣ Seleccionar Prendas Recibidas por Artículo (Checkboxes)")
 
-        p1, p2, p3 = st.columns([0.9, 1.2, 0.9])
-        qty_c = p1.number_input("Cantidad *", min_value=1, max_value=2000, value=10, key="com_qty")
-        cost_c = p2.number_input("Costo Unit. Sin IVA ($) *", min_value=0, max_value=5000000, value=int(ult_c), step=1000, key="com_cost")
-        p3.write("")
-        p3.write("")
-        if p3.button("➕ Agregar Ítem", use_container_width=True, key="btn_add_com"):
-            st.session_state.carrito_compra.append({
-                "sku": sku_c, "prenda": r_sc["PRENDA"], "talla": r_sc["TALLA"],
-                "cantidad": int(qty_c), "costo_unitario": float(cost_c),
-                "ultimo_costo_prev": ult_c
-            })
-            st.rerun()
+        fc1, fc2 = st.columns([1.8, 1.2])
+        filtro_gen_com = fc1.radio(
+            "Filtrar artículos:",
+            ["Todos", "Hombre", "Mujer", "Unisex / Otros"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="com_filt_gen"
+        )
+        solo_rop_com = fc2.checkbox("Solo tallas bajo ROP", value=False, key="com_solo_rop")
 
-        if ult_c > 0 and cost_c > ult_c * 1.10:
-            var_pct = ((cost_c - ult_c) / ult_c) * 100
-            st.warning(f"⚠️ **Alerta de sobrecosto:** Este precio es **{var_pct:.1f}% mayor** al último costo registrado ({fmt_cop(ult_c)}).")
+        skus_com_df, grupos_com = _preparar_grupos_skus(df_sku, filtro_gen_com)
+        items_compra_live = []
+        alertas_sobrecosto = []
 
-        if not st.session_state.carrito_compra:
-            st.info("Agrega los artículos que vienen en la factura o remisión.")
+        for _, gm in grupos_com.iterrows():
+            g_nombre = gm["_GRUPO"]
+            g_icono = _icono_prenda(gm["PRENDA"], gm["CATEGORIA"])
+            df_g = skus_com_df[skus_com_df["_GRUPO"] == g_nombre].copy()
+            if solo_rop_com:
+                df_g = df_g[df_g["SUGERIDO_PEDIR"] > 0]
+            if df_g.empty:
+                continue
+
+            skus_g = df_g["SKU"].tolist()
+            marcados_g = sum(1 for sk in skus_g if st.session_state.get(f"cchk_{cnonce}_{sk}", False))
+            tot_stk_g = int(df_g["STOCK_NUEVO"].sum())
+            badge_g = f" — ✅ {marcados_g} talla(s) a ingresar" if marcados_g > 0 else f" (Stock actual: {tot_stk_g})"
+
+            with st.expander(f"{g_icono} **{g_nombre}**{badge_g}", expanded=(marcados_g > 0)):
+                # Atajo opcional: aplicar el mismo costo unitario a todas las tallas marcadas de este artículo
+                if marcados_g >= 2:
+                    u1, u2 = st.columns([1.5, 1.1])
+                    costo_unif = u1.number_input(
+                        "Aplicar mismo costo unitario ($) a tallas marcadas:",
+                        min_value=0, max_value=5000000, value=0, step=1000,
+                        key=f"cuni_{cnonce}_{g_nombre}"
+                    )
+                    u2.write("")
+                    u2.write("")
+                    if u2.button("⚡ Aplicar costo", key=f"btn_cuni_{cnonce}_{g_nombre}", use_container_width=True):
+                        for sk_u in skus_g:
+                            if st.session_state.get(f"cchk_{cnonce}_{sk_u}", False):
+                                st.session_state[f"ccst_{cnonce}_{sk_u}"] = int(costo_unif)
+                        st.rerun()
+
+                lista_filas = list(df_g.iterrows())
+                n_cols = 2 if len(lista_filas) > 1 else 1
+                cols_grid = st.columns(n_cols)
+
+                for idx_t, (_, rt) in enumerate(lista_filas):
+                    sku_i = rt["SKU"]
+                    talla_i = str(rt["TALLA"])
+                    stk_n = int(rt["STOCK_NUEVO"])
+                    rop_i = int(rt["PUNTO_REORDEN"])
+                    sug_i = int(rt["SUGERIDO_PEDIR"])
+                    ult_c = float(rt["ULTIMO_COSTO"] if rt["ULTIMO_COSTO"] > 0 else rt["COSTO_PROMEDIO"])
+
+                    col_actual = cols_grid[idx_t % n_cols]
+                    with col_actual:
+                        tag_rop = f" · 🚨 Pedir {sug_i}" if sug_i > 0 else ""
+                        lbl_chk = f"Talla **{talla_i}** (Stock: {stk_n}{tag_rop})"
+                        marcado = st.checkbox(lbl_chk, key=f"cchk_{cnonce}_{sku_i}")
+
+                        if marcado:
+                            sc1, sc2 = st.columns([0.85, 1.35])
+                            def_q = sug_i if sug_i > 0 else 10
+                            qty_i = sc1.number_input(
+                                "Cant.",
+                                min_value=1, max_value=5000, value=int(def_q), step=1,
+                                key=f"cqty_{cnonce}_{sku_i}"
+                            )
+                            cost_i = sc2.number_input(
+                                "Costo Unit. ($)",
+                                min_value=0, max_value=5000000, value=int(round(ult_c)), step=1000,
+                                key=f"ccst_{cnonce}_{sku_i}"
+                            )
+                            if ult_c > 0 and cost_i > ult_c * 1.10:
+                                var_pct = ((cost_i - ult_c) / ult_c) * 100
+                                alertas_sobrecosto.append(f"{sku_i}: +{var_pct:.1f}% sobre último costo ({fmt_cop(ult_c)})")
+
+                            items_compra_live.append({
+                                "sku": sku_i,
+                                "prenda": rt["PRENDA"],
+                                "genero": rt["GENERO"],
+                                "talla": talla_i,
+                                "cantidad": int(qty_i),
+                                "costo_unitario": float(cost_i),
+                                "ultimo_costo_prev": ult_c
+                            })
+
+        st.divider()
+        st.markdown("**🛒 Resumen de Factura / Mercancía a Ingresar:**")
+        if alertas_sobrecosto:
+            st.warning("⚠️ **Alerta de sobrecosto (>10%):** " + " | ".join(alertas_sobrecosto))
+
+        if not items_compra_live:
+            st.info("Despliega cualquier artículo arriba (ej. Camisa, Pantalón, Botas) y marca las tallas que llegaron en la factura.")
         else:
             sub_tot = 0.0
             und_tot = 0
-            for idx_c, it in enumerate(st.session_state.carrito_compra):
+            for it in items_compra_live:
                 lin = it["cantidad"] * it["costo_unitario"]
                 sub_tot += lin
                 und_tot += it["cantidad"]
-                cc1, cc2 = st.columns([4.2, 0.8])
-                cc1.markdown(f"- **{it['cantidad']}x** `{it['sku']}` ({it['prenda']} T.{it['talla']}) @ {fmt_cop(it['costo_unitario'])} = **{fmt_cop(lin)}**")
-                if cc2.button("🗑️", key=f"del_com_{idx_c}"):
-                    st.session_state.carrito_compra.pop(idx_c)
-                    st.rerun()
+                st.markdown(
+                    f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) — **Talla {it['talla']}** "
+                    f"@ {fmt_cop(it['costo_unitario'])} = **{fmt_cop(lin)}**"
+                )
 
             iva_val = sub_tot * (iva_pct / 100.0)
             tot_fac = sub_tot + iva_val
@@ -2405,7 +2544,7 @@ def render_tab_compras():
                             "id_requisicion": "" if req_asoc.startswith("(") else req_asoc,
                             "iva": round(iva_val),
                             "observaciones": obs_com.strip(),
-                            "items": st.session_state.carrito_compra
+                            "items": items_compra_live
                         }
                         if soporte_up is not None:
                             b64_s, mime_s, fname_s = preparar_archivo_soporte(soporte_up)
@@ -2414,16 +2553,18 @@ def render_tab_compras():
                             payload["archivo_nombre"] = fname_s
 
                         res = enviar_post_inv(payload, "⏳ Registrando ingreso, recalculando CPP y subiendo soporte...")
-                        st.session_state.carrito_compra = []
+                        _limpiar_formulario_compra()
                         limpiar_cache()
-                        st.success(f"✅ Ingreso **{res['id_ingreso']}** registrado ({res['total_unidades']} und). Costo Promedio Ponderado actualizado.")
-                        time.sleep(1.2)
+                        st.session_state.ultimo_aviso_compra = (
+                            f"✅ **Ingreso {res['id_ingreso']} registrado con éxito** ({res['total_unidades']:,} unidades · "
+                            f"Total {fmt_cop(res['total_factura'])}). Inventario y Costo Promedio Ponderado actualizados."
+                        )
                         st.rerun()
                     except Exception as e:
                         st.error(f"❌ Error registrando ingreso: {e}")
 
-            if bc2.button("🧹 Limpiar", use_container_width=True, key="btn_clr_com"):
-                st.session_state.carrito_compra = []
+            if bc2.button("🧹 Limpiar Selección", use_container_width=True, key="btn_clr_com"):
+                _limpiar_formulario_compra()
                 st.rerun()
 
     st.divider()
@@ -2447,141 +2588,254 @@ def render_tab_devoluciones():
     sub1, sub2 = st.tabs(["↩️ Registrar Devolución / Retiro", "🧼 Gestión de Cuarentena / Lavandería"])
 
     with sub1:
-        st.caption("Recibe dotación por retiro, despido, desistimiento o mal estado. Separa automáticamente Stock Nuevo, Recuperado, Cuarentena y Bajas, y calcula descuentos a nómina.")
+        st.caption(
+            "Recibe dotación por retiro, despido, desistimiento o mal estado usando selección desplegable con checkboxes. "
+            "Separa automáticamente Stock Nuevo, Recuperado, Cuarentena y Bajas, y calcula descuentos a nómina."
+        )
+
+        dnonce = st.session_state.get("dev_form_nonce", 0)
+        dpf = st.session_state.get("dev_prefill", {})
+
+        if st.session_state.get("ultimo_aviso_dev"):
+            st.success(st.session_state.ultimo_aviso_dev)
+            st.session_state.ultimo_aviso_dev = None
 
         d1, d2, d3 = st.columns([1.2, 1.6, 1.2])
-        ced_dev = d1.text_input("Cédula del Colaborador *", key="dev_ced").strip()
+        ced_dev = d1.text_input("Cédula del Colaborador *", value=dpf.get("cedula", ""), key=f"dev_ced_{dnonce}").strip()
 
         # Buscar automáticamente entregas previas de esta cédula
-        nom_sug = ""
-        ciu_sug = "CALI"
+        nom_sug = dpf.get("nombre", "")
+        ciu_sug = dpf.get("ciudad", "CALI")
+        items_previos_colab = []
         if ced_dev and not df_act.empty and "CEDULA" in df_act.columns:
             actas_c = df_act[df_act["CEDULA"].astype(str).str.strip() == ced_dev]
             if not actas_c.empty:
-                nom_sug = str(actas_c.iloc[-1].get("NOMBRE_COLAB", ""))
-                ciu_sug = str(actas_c.iloc[-1].get("CIUDAD", "CALI"))
+                if not nom_sug:
+                    nom_sug = str(actas_c.iloc[-1].get("NOMBRE_COLAB", ""))
+                if ciu_sug == "CALI":
+                    ciu_sug = str(actas_c.iloc[-1].get("CIUDAD", "CALI"))
                 with st.expander(f"📋 Historial de Dotación Entregada a C.C. {ced_dev} ({len(actas_c)} acta(s))", expanded=True):
                     for _, ac in actas_c.iterrows():
                         try:
                             dets = json.loads(ac.get("DETALLE_JSON", "[]") or "[]")
                             resumen_p = ", ".join([f"{x['cantidad']}x {x['prenda']} T.{x['talla']}" for x in dets])
+                            items_previos_colab.extend(dets)
                         except Exception:
                             resumen_p = ""
                         st.markdown(f"- **`{ac['ID_ACTA']}`** ({ac['FECHA_ENTREGA']} · {ac['MOTIVO_ENTREGA']}): {resumen_p}")
 
-        nom_dev = d2.text_input("Nombre Completo *", value=nom_sug, key="dev_nom").strip().upper()
-        ciu_dev = d3.text_input("Ciudad / Sede", value=ciu_sug, key="dev_ciu").strip().upper()
+                    if items_previos_colab:
+                        if st.button("⚡ Marcar automáticamente estas prendas como Devueltas", key=f"btn_pref_dev_{dnonce}"):
+                            for it_p in items_previos_colab:
+                                sk_p = it_p.get("sku", "")
+                                if sk_p:
+                                    st.session_state[f"dok_chk_{dnonce}_{sk_p}"] = True
+                                    st.session_state[f"dok_qty_{dnonce}_{sk_p}"] = int(it_p.get("cantidad", 1))
+                                    st.session_state[f"dok_dst_{dnonce}_{sk_p}"] = "CUARENTENA"
+                            st.toast("✅ Prendas entregadas marcadas en la columna de devolución.", icon="⚡")
+                            st.rerun()
+
+        nom_dev = d2.text_input("Nombre Completo *", value=nom_sug, key=f"dev_nom_{dnonce}").strip().upper()
+        ciu_dev = d3.text_input("Ciudad / Sede", value=ciu_sug, key=f"dev_ciu_{dnonce}").strip().upper()
 
         d4, d5, d6 = st.columns(3)
-        mot_dev = d4.selectbox("Motivo de Devolución *", MOTIVOS_DEVOLUCION, key="dev_mot")
-        f_dev = d5.date_input("Fecha de Devolución", value=date.today(), key="dev_fec")
-        obs_dev = d6.text_input("Observaciones", placeholder="Ej: Botas rotas por uso, camisa sin estrenar...", key="dev_obs")
+        mot_dev = d4.selectbox("Motivo de Devolución *", MOTIVOS_DEVOLUCION, key=f"dev_mot_{dnonce}")
+        f_dev = d5.date_input("Fecha de Devolución", value=date.today(), key=f"dev_fec_{dnonce}")
+        obs_dev = d6.text_input("Observaciones", placeholder="Ej: Botas rotas por uso, camisa sin estrenar...", key=f"dev_obs_{dnonce}")
+
+        st.divider()
+        filtro_gen_dev = st.radio(
+            "Filtrar artículos en devolución:",
+            ["Todos", "Hombre", "Mujer", "Unisex / Otros"],
+            horizontal=True,
+            key="dev_filt_gen"
+        )
+
+        skus_dev_df, grupos_dev = _preparar_grupos_skus(df_sku, filtro_gen_dev)
 
         col_ok, col_fa = st.columns(2, gap="large")
-        skus_all = df_sku.copy()
-        skus_all["LABEL"] = skus_all.apply(lambda r: f"{r['SKU']} | {r['PRENDA']} ({r['GENERO']}) T.{r['TALLA']}", axis=1)
+        items_dev_ok_live = []
+        items_dev_falt_live = []
 
+        # COLUMNA IZQUIERDA: PRENDAS QUE SÍ DEVUELVE (Desplegable + Checkboxes)
         with col_ok:
-            st.markdown("##### ✅ Prendas que SÍ Devuelve")
-            s_ok = st.selectbox("Artículo devuelto:", skus_all["SKU"].tolist(), format_func=lambda s: skus_all.loc[skus_all["SKU"]==s, "LABEL"].values[0], key="dev_sku_ok")
-            ro = skus_all[skus_all["SKU"] == s_ok].iloc[0]
-            k1, k2 = st.columns([0.8, 1.8])
-            q_ok = k1.number_input("Cant.", min_value=1, max_value=50, value=1, key="dev_q_ok")
-            dest_ok = k2.selectbox("Destino en Inventario", list(DESTINOS_DEVOLUCION.keys()), format_func=lambda k: DESTINOS_DEVOLUCION[k], key="dev_dest_ok")
-            est_fis = st.text_input("Detalle estado físico", value="Buen estado / Revisar", key="dev_fis_ok")
-            if st.button("➕ Agregar Prenda Devuelta", use_container_width=True, key="btn_add_dok"):
-                st.session_state.carrito_dev_ok.append({
-                    "sku": s_ok, "prenda": ro["PRENDA"], "talla": ro["TALLA"],
-                    "cantidad": int(q_ok), "destino": dest_ok, "estado_fisico": est_fis.strip()
-                })
-                st.rerun()
+            st.markdown("#### ✅ Prendas que SÍ Devuelve")
+            for _, gm in grupos_dev.iterrows():
+                g_nombre = gm["_GRUPO"]
+                g_icono = _icono_prenda(gm["PRENDA"], gm["CATEGORIA"])
+                df_g = skus_dev_df[skus_dev_df["_GRUPO"] == g_nombre].copy()
+                if df_g.empty:
+                    continue
 
-            for i, it in enumerate(st.session_state.carrito_dev_ok):
-                x1, x2 = st.columns([4, 1])
-                x1.markdown(f"- **{it['cantidad']}x** {it['prenda']} T.{it['talla']} → `{it['destino']}`")
-                if x2.button("🗑️", key=f"del_dok_{i}"):
-                    st.session_state.carrito_dev_ok.pop(i)
-                    st.rerun()
+                skus_g = df_g["SKU"].tolist()
+                marc_g = sum(1 for sk in skus_g if st.session_state.get(f"dok_chk_{dnonce}_{sk}", False))
+                badge_g = f" — ✅ {marc_g} marcada(s)" if marc_g > 0 else ""
 
+                with st.expander(f"{g_icono} **{g_nombre}**{badge_g}", expanded=(marc_g > 0)):
+                    lista_filas = list(df_g.iterrows())
+                    n_cols = 2 if len(lista_filas) > 1 else 1
+                    cols_grid = st.columns(n_cols)
+
+                    for idx_t, (_, rt) in enumerate(lista_filas):
+                        sku_i = rt["SKU"]
+                        talla_i = str(rt["TALLA"])
+                        with cols_grid[idx_t % n_cols]:
+                            marcado = st.checkbox(f"Talla **{talla_i}**", key=f"dok_chk_{dnonce}_{sku_i}")
+                            if marcado:
+                                q_i = st.number_input(
+                                    "Cant.", min_value=1, max_value=50, value=1, step=1,
+                                    key=f"dok_qty_{dnonce}_{sku_i}"
+                                )
+                                dst_i = st.selectbox(
+                                    "Destino",
+                                    list(DESTINOS_DEVOLUCION.keys()),
+                                    index=2,  # CUARENTENA por defecto
+                                    format_func=lambda k: DESTINOS_DEVOLUCION[k].split(" (")[0],
+                                    key=f"dok_dst_{dnonce}_{sku_i}"
+                                )
+                                fis_i = st.text_input(
+                                    "Estado físico",
+                                    value="Buen estado / Revisar",
+                                    key=f"dok_fis_{dnonce}_{sku_i}"
+                                )
+                                items_dev_ok_live.append({
+                                    "sku": sku_i,
+                                    "prenda": rt["PRENDA"],
+                                    "genero": rt["GENERO"],
+                                    "talla": talla_i,
+                                    "cantidad": int(q_i),
+                                    "destino": dst_i,
+                                    "estado_fisico": fis_i.strip()
+                                })
+
+        # COLUMNA DERECHA: PRENDAS NO DEVUELTAS / DESCUENTO NÓMINA (Desplegable + Checkboxes)
         with col_fa:
-            st.markdown("##### ❌ Prendas NO Devueltas (Descuento Nómina)")
-            s_fa = st.selectbox("Artículo faltante:", skus_all["SKU"].tolist(), format_func=lambda s: skus_all.loc[skus_all["SKU"]==s, "LABEL"].values[0], key="dev_sku_fa")
-            rf = skus_all[skus_all["SKU"] == s_fa].iloc[0]
-            cpp_fa = int(rf["COSTO_PROMEDIO"])
-            f1, f2 = st.columns([0.8, 1.4])
-            q_fa = f1.number_input("Cant.", min_value=1, max_value=50, value=1, key="dev_q_fa")
-            val_fa = f2.number_input("Valor a descontar ($ total)", min_value=0, max_value=5000000, value=cpp_fa * int(q_fa), step=1000, key="dev_val_fa")
-            if st.button("➕ Agregar Faltante / Descuento", use_container_width=True, key="btn_add_dfa"):
-                st.session_state.carrito_dev_falt.append({
-                    "sku": s_fa, "prenda": rf["PRENDA"], "talla": rf["TALLA"],
-                    "cantidad": int(q_fa), "valor_descuento": float(val_fa)
-                })
-                st.rerun()
+            st.markdown("#### ❌ Prendas NO Devueltas (Descuento Nómina)")
+            for _, gm in grupos_dev.iterrows():
+                g_nombre = gm["_GRUPO"]
+                g_icono = _icono_prenda(gm["PRENDA"], gm["CATEGORIA"])
+                df_g = skus_dev_df[skus_dev_df["_GRUPO"] == g_nombre].copy()
+                if df_g.empty:
+                    continue
 
-            tot_desc = 0.0
-            for i, it in enumerate(st.session_state.carrito_dev_falt):
-                tot_desc += it["valor_descuento"]
-                y1, y2 = st.columns([4, 1])
-                y1.markdown(f"- **{it['cantidad']}x** {it['prenda']} T.{it['talla']} → Descuento: **{fmt_cop(it['valor_descuento'])}**")
-                if y2.button("🗑️", key=f"del_dfa_{i}"):
-                    st.session_state.carrito_dev_falt.pop(i)
-                    st.rerun()
-            if tot_desc > 0:
-                st.error(f"💸 **Total a descontar en liquidación/nómina:** {fmt_cop(tot_desc)}")
+                skus_g = df_g["SKU"].tolist()
+                marc_g = sum(1 for sk in skus_g if st.session_state.get(f"dfa_chk_{dnonce}_{sk}", False))
+                badge_g = f" — ❌ {marc_g} faltante(s)" if marc_g > 0 else ""
 
-        st.write("")
-        if st.button("💾 Registrar Devolución y Generar Paz y Salvo (.PDF)", type="primary", use_container_width=True, key="btn_save_dev"):
-            if not ced_dev or not nom_dev:
-                st.error("Cédula y Nombre son obligatorios.")
-            elif not st.session_state.carrito_dev_ok and not st.session_state.carrito_dev_falt:
-                st.error("Agrega al menos una prenda devuelta o un elemento faltante.")
-            else:
-                try:
-                    tot_desc_calc = sum(x["valor_descuento"] for x in st.session_state.carrito_dev_falt)
-                    dest_res = ", ".join(sorted(set(x["destino"] for x in st.session_state.carrito_dev_ok))) or "SOLO DESCUENTO"
-                    res = enviar_post_inv({
-                        "action": "registrar_devolucion",
-                        "actor": user["nombre"],
-                        "fecha_dev": f_dev.strftime("%Y-%m-%d"),
-                        "cedula": ced_dev,
-                        "nombre_colab": nom_dev,
-                        "ciudad": ciu_dev,
-                        "motivo_dev": mot_dev,
-                        "estado_fisico": obs_dev.strip(),
-                        "destino_resumen": dest_res,
-                        "items_devueltos": st.session_state.carrito_dev_ok,
-                        "items_faltantes": st.session_state.carrito_dev_falt,
-                        "valor_descuento_nomina": tot_desc_calc,
-                        "observaciones": obs_dev.strip()
-                    }, "⏳ Registrando devolución y actualizando inventarios...")
+                with st.expander(f"{g_icono} **{g_nombre}**{badge_g}", expanded=(marc_g > 0)):
+                    lista_filas = list(df_g.iterrows())
+                    n_cols = 2 if len(lista_filas) > 1 else 1
+                    cols_grid = st.columns(n_cols)
 
-                    if REPORTLAB_OK:
-                        pdf_ps = generar_pdf_paz_y_salvo({
-                            "id_dev": res["id_dev"],
+                    for idx_t, (_, rt) in enumerate(lista_filas):
+                        sku_i = rt["SKU"]
+                        talla_i = str(rt["TALLA"])
+                        cpp_i = int(round(float(rt["COSTO_PROMEDIO"])))
+                        with cols_grid[idx_t % n_cols]:
+                            lbl_fa = f"Talla **{talla_i}**" + (f" ({fmt_cop(cpp_i)})" if cpp_i > 0 else "")
+                            marcado = st.checkbox(lbl_fa, key=f"dfa_chk_{dnonce}_{sku_i}")
+                            if marcado:
+                                sc1, sc2 = st.columns([0.8, 1.4])
+                                q_f = sc1.number_input(
+                                    "Cant.", min_value=1, max_value=50, value=1, step=1,
+                                    key=f"dfa_qty_{dnonce}_{sku_i}"
+                                )
+                                val_f = sc2.number_input(
+                                    "Descuento ($ total)",
+                                    min_value=0, max_value=5000000, value=int(cpp_i * q_f), step=1000,
+                                    key=f"dfa_val_{dnonce}_{sku_i}"
+                                )
+                                items_dev_falt_live.append({
+                                    "sku": sku_i,
+                                    "prenda": rt["PRENDA"],
+                                    "genero": rt["GENERO"],
+                                    "talla": talla_i,
+                                    "cantidad": int(q_f),
+                                    "valor_descuento": float(val_f)
+                                })
+
+        # Resumen consolidado de devolución y descuento
+        st.divider()
+        st.markdown("**📋 Resumen de Devolución / Liquidación:**")
+        if not items_dev_ok_live and not items_dev_falt_live:
+            st.info("Despliega los artículos arriba y marca las tallas devueltas (izquierda) o no devueltas para descuento (derecha).")
+        else:
+            r_ok, r_fa = st.columns(2)
+            with r_ok:
+                st.markdown("**✅ Devueltas:**")
+                if not items_dev_ok_live:
+                    st.caption("Ninguna prenda devuelta marcada.")
+                else:
+                    for it in items_dev_ok_live:
+                        st.markdown(f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) **T.{it['talla']}** → `{it['destino']}`")
+            with r_fa:
+                st.markdown("**❌ Faltantes / Descuento:**")
+                tot_desc = sum(x["valor_descuento"] for x in items_dev_falt_live)
+                if not items_dev_falt_live:
+                    st.caption("Sin faltantes — Paz y Salvo limpio.")
+                else:
+                    for it in items_dev_falt_live:
+                        st.markdown(f"- **{it['cantidad']}x** {it['prenda']} ({it['genero']}) **T.{it['talla']}** → **{fmt_cop(it['valor_descuento'])}**")
+                    st.error(f"💸 **Total a descontar en liquidación/nómina:** {fmt_cop(tot_desc)}")
+
+            bd1, bd2 = st.columns([2.5, 1])
+            if bd1.button("💾 Registrar Devolución y Generar Paz y Salvo (.PDF)", type="primary", use_container_width=True, key="btn_save_dev"):
+                if not ced_dev or not nom_dev:
+                    st.error("Cédula y Nombre son obligatorios.")
+                else:
+                    try:
+                        tot_desc_calc = sum(x["valor_descuento"] for x in items_dev_falt_live)
+                        dest_res = ", ".join(sorted(set(x["destino"] for x in items_dev_ok_live))) or "SOLO DESCUENTO"
+                        res = enviar_post_inv({
+                            "action": "registrar_devolucion",
+                            "actor": user["nombre"],
                             "fecha_dev": f_dev.strftime("%Y-%m-%d"),
                             "cedula": ced_dev,
                             "nombre_colab": nom_dev,
                             "ciudad": ciu_dev,
                             "motivo_dev": mot_dev,
-                            "items_devueltos": st.session_state.carrito_dev_ok,
-                            "items_faltantes": st.session_state.carrito_dev_falt,
+                            "estado_fisico": obs_dev.strip(),
+                            "destino_resumen": dest_res,
+                            "items_devueltos": items_dev_ok_live,
+                            "items_faltantes": items_dev_falt_live,
                             "valor_descuento_nomina": tot_desc_calc,
-                            "observaciones": obs_dev.strip(),
-                            "actor": user["nombre"]
-                        })
-                        st.session_state.ultimo_paz_salvo_pdf = {
-                            "id_dev": res["id_dev"],
-                            "bytes": pdf_ps,
-                            "filename": f"PAZ_Y_SALVO_DOTACION_{ced_dev}_{res['id_dev']}.pdf"
-                        }
+                            "observaciones": obs_dev.strip()
+                        }, "⏳ Registrando devolución y actualizando inventarios...")
 
-                    st.session_state.carrito_dev_ok = []
-                    st.session_state.carrito_dev_falt = []
-                    limpiar_cache()
-                    st.success(f"✅ Devolución **{res['id_dev']}** registrada correctamente.")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"❌ Error registrando devolución: {e}")
+                        if REPORTLAB_OK:
+                            pdf_ps = generar_pdf_paz_y_salvo({
+                                "id_dev": res["id_dev"],
+                                "fecha_dev": f_dev.strftime("%Y-%m-%d"),
+                                "cedula": ced_dev,
+                                "nombre_colab": nom_dev,
+                                "ciudad": ciu_dev,
+                                "motivo_dev": mot_dev,
+                                "items_devueltos": items_dev_ok_live,
+                                "items_faltantes": items_dev_falt_live,
+                                "valor_descuento_nomina": tot_desc_calc,
+                                "observaciones": obs_dev.strip(),
+                                "actor": user["nombre"]
+                            })
+                            st.session_state.ultimo_paz_salvo_pdf = {
+                                "id_dev": res["id_dev"],
+                                "nombre": nom_dev,
+                                "bytes": pdf_ps,
+                                "filename": f"PAZ_Y_SALVO_DOTACION_{ced_dev}_{res['id_dev']}.pdf"
+                            }
+
+                        _limpiar_formulario_devolucion()
+                        limpiar_cache()
+                        st.session_state.ultimo_aviso_dev = (
+                            f"✅ **Devolución {res['id_dev']} registrada** para **{nom_dev}** (CC {ced_dev}). "
+                            "El inventario fue actualizado y el formulario quedó limpio."
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Error registrando devolución: {e}")
+
+            if bd2.button("🧹 Limpiar Selección", use_container_width=True, key="btn_clr_dev"):
+                _limpiar_formulario_devolucion()
+                st.rerun()
 
         if st.session_state.ultimo_paz_salvo_pdf:
             ps = st.session_state.ultimo_paz_salvo_pdf
