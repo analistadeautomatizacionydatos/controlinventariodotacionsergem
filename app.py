@@ -59,6 +59,40 @@ LOGO_PATH = "sergemLogo.png" if os.path.exists("sergemLogo.png") else None
 CIUDADES_RETIRO_PRESENCIAL_CALI = {"CALI", "JAMUNDI", "YUMBO", "PALMIRA"}
 CONDICIONES_FISICAS_DEV = ["BUENO", "INTERMEDIO", "DETERIORADO"]
 
+# Ficha técnica de consumo de tela por talla (BOM) — Bellatela + Distridose
+BOM_TELAS_CATALOGO = [
+    # (sku, descripcion, talla, metros_por_unidad, tipo_tela, tipo_maquila)
+    ("CAM-M-XS",  "BLUSA / CAMISA DAMA", "XS",  1.05, "OXFORD",   "CAMISA"),
+    ("CAM-M-S",   "BLUSA / CAMISA DAMA", "S",   1.10, "OXFORD",   "CAMISA"),
+    ("CAM-M-M",   "BLUSA / CAMISA DAMA", "M",   1.10, "OXFORD",   "CAMISA"),
+    ("CAM-M-L",   "BLUSA / CAMISA DAMA", "L",   1.20, "OXFORD",   "CAMISA"),
+    ("CAM-M-XL",  "BLUSA / CAMISA DAMA", "XL",  1.25, "OXFORD",   "CAMISA"),
+    ("CAM-M-XXL", "BLUSA / CAMISA DAMA", "XXL", 1.30, "OXFORD",   "CAMISA"),
+    ("CAM-H-S",   "CAMISA HOMBRE",       "S",   1.50, "OXFORD",   "CAMISA"),
+    ("CAM-H-M",   "CAMISA HOMBRE",       "M",   1.55, "OXFORD",   "CAMISA"),
+    ("CAM-H-L",   "CAMISA HOMBRE",       "L",   1.60, "OXFORD",   "CAMISA"),
+    ("CAM-H-XL",  "CAMISA HOMBRE",       "XL",  1.60, "OXFORD",   "CAMISA"),
+    ("CAM-H-XXL", "CAMISA HOMBRE",       "XXL", 1.62, "OXFORD",   "CAMISA"),
+    ("CAM-H-3XL", "CAMISA HOMBRE",       "3XL", 1.64, "OXFORD",   "CAMISA"),
+    ("PAN-M-6",   "PANTALON DAMA",       "6",   1.05, "MINIMATT", "PANTALON"),
+    ("PAN-M-8",   "PANTALON DAMA",       "8",   1.05, "MINIMATT", "PANTALON"),
+    ("PAN-M-10",  "PANTALON DAMA",       "10",  1.08, "MINIMATT", "PANTALON"),
+    ("PAN-M-12",  "PANTALON DAMA",       "12",  1.10, "MINIMATT", "PANTALON"),
+    ("PAN-M-14",  "PANTALON DAMA",       "14",  1.10, "MINIMATT", "PANTALON"),
+    ("PAN-M-16",  "PANTALON DAMA",       "16",  1.20, "MINIMATT", "PANTALON"),
+    ("PAN-M-18",  "PANTALON DAMA",       "18",  1.25, "MINIMATT", "PANTALON"),
+    ("PAN-H-28",  "PANTALON HOMBRE",     "28",  1.20, "MINIMATT", "PANTALON"),
+    ("PAN-H-30",  "PANTALON HOMBRE",     "30",  1.20, "MINIMATT", "PANTALON"),
+    ("PAN-H-32",  "PANTALON HOMBRE",     "32",  1.23, "MINIMATT", "PANTALON"),
+    ("PAN-H-34",  "PANTALON HOMBRE",     "34",  1.25, "MINIMATT", "PANTALON"),
+    ("PAN-H-36",  "PANTALON HOMBRE",     "36",  1.28, "MINIMATT", "PANTALON"),
+    ("PAN-H-38",  "PANTALON HOMBRE",     "38",  1.30, "MINIMATT", "PANTALON"),
+    ("PAN-H-40",  "PANTALON HOMBRE",     "40",  1.35, "MINIMATT", "PANTALON"),
+    ("PAN-H-42",  "PANTALON HOMBRE",     "42",  1.40, "MINIMATT", "PANTALON"),
+    ("PAN-H-44",  "PANTALON HOMBRE",     "44",  1.45, "MINIMATT", "PANTALON"),
+]
+PROTECTOR_CAMISA_METROS = 0.06
+
 def _normalizar_sin_tildes(texto):
     s = unicodedata.normalize("NFKD", str(texto or "").strip().upper())
     return "".join(ch for ch in s if not unicodedata.combining(ch))
@@ -2351,6 +2385,288 @@ def generar_informe_gerencial_pdf(df_sku, usuario_nombre, iva_pct=19.0):
     doc.build(story, onFirstPage=_footer_ger, onLaterPages=_footer_ger)
     return buf.getvalue()
 
+def generar_solicitud_telas_maquila_excel(df_bom_sel, resumen_bom, usuario_nombre):
+    """
+    Genera el archivo Excel profesional de Solicitud de Compra de Telas (Bellatela)
+    y Corte/Confección (Distridose) replicando el formato operativo con fórmulas vivas.
+    """
+    wb = openpyxl.Workbook()
+    fill_dark = PatternFill("solid", fgColor="1E293B")
+    fill_red = PatternFill("solid", fgColor="D90429")
+    fill_ox = PatternFill("solid", fgColor="FEF3C7")
+    fill_dama = PatternFill("solid", fgColor="E0F2FE")
+    fill_mm = PatternFill("solid", fgColor="F1F5F9")
+    fill_sub = PatternFill("solid", fgColor="E2E8F0")
+
+    font_title = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+    font_th = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_norm = Font(name="Calibri", size=10, color="1E293B")
+    font_muted = Font(name="Calibri", size=9, italic=True, color="475569")
+    thin = Side(border_style="thin", color="CBD5E1")
+    border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    iva_rate = float(resumen_bom.get("iva_pct", 19.0)) / 100.0
+    p_ox = float(resumen_bom.get("precio_ox", 10084.0))
+    p_mm = float(resumen_bom.get("precio_mm", 4202.0))
+    c_maq_cam = float(resumen_bom.get("maquila_cam", 15000.0))
+    c_maq_pan = float(resumen_bom.get("maquila_pan", 15500.0))
+
+    ws = wb.active
+    ws.title = "Solicitud_Tela_Maquila"
+    ws.merge_cells("A1:I1")
+    ws["A1"] = "SERGEM MENSAJERÍA S.A.S. — SOLICITUD DE COMPRA DE TELAS (BELLATELA) Y MAQUILA (DISTRIDOSE)"
+    ws["A1"].font = font_title
+    ws["A1"].fill = fill_dark
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells("A2:I2")
+    ws["A2"] = f"Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Elaborado por: {usuario_nombre} | Valores base sin IVA (IVA ref.: {int(iva_rate*100)}%)"
+    ws["A2"].font = font_muted
+    ws.row_dimensions[2].height = 18
+
+    headers = [
+        "DESCRIPCIÓN", "TALLA", "TIPO TELA", "CANT. TELA X UND (m)",
+        "PEDIDO TOTAL (UND)", "TELA TOTAL (m)", "COSTO TELA (Sin IVA)",
+        "COSTO MAQUILA (Sin IVA)", "COSTO TOTAL (Sin IVA)"
+    ]
+    for ci, h in enumerate(headers, start=1):
+        c = ws.cell(row=4, column=ci, value=h)
+        c.font = font_th
+        c.fill = fill_dark
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_all
+    ws.row_dimensions[4].height = 26
+    ws.freeze_panes = "A5"
+
+    r_cur = 5
+    r_ini = r_cur
+    for _, row in df_bom_sel.iterrows():
+        desc = str(row["DESCRIPCION"])
+        talla = str(row["TALLA"])
+        tela_t = str(row["TIPO_TELA"])
+        mts_u = float(row["CANT_TELA_UND"])
+        qty = int(row["PEDIDO_TOTAL"])
+        es_prot = (desc == "PROTECTOR DE CAMISA")
+
+        p_m = p_ox if tela_t == "OXFORD" else p_mm
+        c_maq = 0.0 if es_prot else (c_maq_cam if str(row["TIPO_MAQUILA"]) == "CAMISA" else c_maq_pan)
+
+        ws.cell(row=r_cur, column=1, value=desc).font = font_bold if es_prot else font_norm
+        ws.cell(row=r_cur, column=2, value=talla).font = font_norm
+        ws.cell(row=r_cur, column=3, value=tela_t).font = font_norm
+        ws.cell(row=r_cur, column=4, value=mts_u).font = font_norm
+        ws.cell(row=r_cur, column=5, value=qty).font = font_bold
+        ws.cell(row=r_cur, column=6, value=f"=ROUND(D{r_cur}*E{r_cur},2)").font = font_bold
+        ws.cell(row=r_cur, column=7, value=f"=ROUND(F{r_cur}*{p_m},0)").font = font_norm
+        ws.cell(row=r_cur, column=8, value=f"=ROUND(E{r_cur}*{c_maq},0)").font = font_norm
+        ws.cell(row=r_cur, column=9, value=f"=G{r_cur}+H{r_cur}").font = font_bold
+
+        row_fill = fill_sub if es_prot else (fill_dama if "DAMA" in desc else (fill_ox if tela_t == "OXFORD" else fill_mm))
+        for ci in range(1, 10):
+            cell = ws.cell(row=r_cur, column=ci)
+            cell.border = border_all
+            cell.fill = row_fill
+            if ci in (2, 3, 5):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif ci in (4, 6):
+                cell.number_format = "0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            elif ci in (7, 8, 9):
+                cell.number_format = "$#,##0"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+        ws.row_dimensions[r_cur].height = 20
+        r_cur += 1
+
+    r_fin = r_cur - 1
+    if r_fin >= r_ini:
+        ws.cell(row=r_cur, column=1, value="TOTALES PRODUCCIÓN").font = font_bold
+        ws.cell(row=r_cur, column=5, value=f"=SUMIF(A{r_ini}:A{r_fin},\"<>PROTECTOR DE CAMISA\",E{r_ini}:E{r_fin})").font = font_bold
+        ws.cell(row=r_cur, column=6, value=f"=SUM(F{r_ini}:F{r_fin})").font = font_bold
+        ws.cell(row=r_cur, column=7, value=f"=SUM(G{r_ini}:G{r_fin})").font = font_bold
+        ws.cell(row=r_cur, column=8, value=f"=SUM(H{r_ini}:H{r_fin})").font = font_bold
+        ws.cell(row=r_cur, column=9, value=f"=SUM(I{r_ini}:I{r_fin})").font = font_bold
+        for ci in range(1, 10):
+            c = ws.cell(row=r_cur, column=ci)
+            c.fill = fill_sub
+            c.border = border_all
+            if ci == 5:
+                c.number_format = "#,##0"
+                c.alignment = Alignment(horizontal="center")
+            elif ci == 6:
+                c.number_format = "0.00"
+                c.alignment = Alignment(horizontal="right")
+            elif ci in (7, 8, 9):
+                c.number_format = "$#,##0"
+                c.alignment = Alignment(horizontal="right")
+
+    # Bloque Resumen por Proveedor (Bellatela + Distridose)
+    r_cur += 2
+    ws.merge_cells(start_row=r_cur, start_column=1, end_row=r_cur, end_column=9)
+    ws.cell(row=r_cur, column=1, value="RESUMEN DE COMPRA POR PROVEEDOR (CON DESCUENTO DE SALDO EN TALLER)").font = font_th
+    ws.cell(row=r_cur, column=1).fill = fill_red
+    ws.cell(row=r_cur, column=1).alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[r_cur].height = 24
+    r_cur += 1
+
+    hdr_res = ["Proveedor", "Concepto", "Cant. Bruta", "Saldo Taller", "Neto a Pedir", "Rollos Est.", "Subtotal Sin IVA", f"IVA ({int(iva_rate*100)}%)", "Total Con IVA"]
+    for ci, h in enumerate(hdr_res, start=1):
+        c = ws.cell(row=r_cur, column=ci, value=h)
+        c.font = font_th
+        c.fill = fill_dark
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = border_all
+    r_cur += 1
+
+    filas_prov = [
+        ("BELLATELA S.A.S.", "Tela Oxford Camisero Celeste (m)", resumen_bom["ox_bruto"], resumen_bom["saldo_ox"], resumen_bom["ox_neto"], resumen_bom["rollos_ox"], resumen_bom["ox_sub"]),
+        ("BELLATELA S.A.S.", "Tela Minimatt Pluss Turqui (m)", resumen_bom["mm_bruto"], resumen_bom["saldo_mm"], resumen_bom["mm_neto"], resumen_bom["rollos_mm"], resumen_bom["mm_sub"]),
+        ("DISTRIDOSE S.A.S.", "Corte y Confección Camisa / Blusa (und)", resumen_bom["und_cam"], 0, resumen_bom["und_cam"], 0, resumen_bom["maq_cam_sub"]),
+        ("DISTRIDOSE S.A.S.", "Corte y Confección Pantalón (und)", resumen_bom["und_pan"], 0, resumen_bom["und_pan"], 0, resumen_bom["maq_pan_sub"]),
+    ]
+    r_pi = r_cur
+    for prov_n, conc, br, sal, net, rol_e, sub_v in filas_prov:
+        ws.cell(row=r_cur, column=1, value=prov_n).font = font_bold
+        ws.cell(row=r_cur, column=2, value=conc).font = font_norm
+        ws.cell(row=r_cur, column=3, value=round(br, 2)).font = font_norm
+        ws.cell(row=r_cur, column=4, value=round(sal, 2)).font = font_norm
+        ws.cell(row=r_cur, column=5, value=round(net, 2)).font = font_bold
+        ws.cell(row=r_cur, column=6, value=rol_e if rol_e > 0 else "-").font = font_bold
+        ws.cell(row=r_cur, column=7, value=round(sub_v)).font = font_norm
+        ws.cell(row=r_cur, column=8, value=f"=ROUND(G{r_cur}*{iva_rate},0)").font = font_norm
+        ws.cell(row=r_cur, column=9, value=f"=G{r_cur}+H{r_cur}").font = font_bold
+        for ci in range(1, 10):
+            c = ws.cell(row=r_cur, column=ci)
+            c.border = border_all
+            if ci in (3, 4, 5):
+                c.number_format = "0.00" if "(m)" in conc else "#,##0"
+                c.alignment = Alignment(horizontal="right")
+            elif ci == 6:
+                c.alignment = Alignment(horizontal="center")
+            elif ci in (7, 8, 9):
+                c.number_format = "$#,##0"
+                c.alignment = Alignment(horizontal="right")
+        r_cur += 1
+
+    ws.cell(row=r_cur, column=1, value="TOTAL INVERSIÓN LOTE").font = font_bold
+    ws.cell(row=r_cur, column=7, value=f"=SUM(G{r_pi}:G{r_cur-1})").font = font_bold
+    ws.cell(row=r_cur, column=8, value=f"=SUM(H{r_pi}:H{r_cur-1})").font = font_bold
+    ws.cell(row=r_cur, column=9, value=f"=SUM(I{r_pi}:I{r_cur-1})").font = font_bold
+    for ci in range(1, 10):
+        c = ws.cell(row=r_cur, column=ci)
+        c.fill = fill_sub
+        c.border = border_all
+        if ci in (7, 8, 9):
+            c.number_format = "$#,##0"
+            c.alignment = Alignment(horizontal="right")
+
+    for ci, w in enumerate([26, 32, 14, 16, 16, 14, 20, 18, 20], start=1):
+        ws.column_dimensions[get_column_letter(ci)].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+def generar_solicitud_telas_maquila_pdf(df_bom_sel, resumen_bom, usuario_nombre):
+    """Genera la Orden Ejecutiva en PDF de Telas (Bellatela) y Corte/Confección (Distridose)."""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=0.48*inch, rightMargin=0.48*inch, topMargin=0.42*inch, bottomMargin=0.48*inch)
+    styles = getSampleStyleSheet()
+    c_slate = colors.HexColor("#1E293B")
+    c_red = colors.HexColor("#D90429")
+    c_border = colors.HexColor("#CBD5E1")
+    c_zebra = colors.HexColor("#F8FAFC")
+    st_cell = ParagraphStyle("BC", parent=styles["Normal"], fontName="Helvetica", fontSize=7.8, leading=10)
+    st_bold = ParagraphStyle("BB", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.8, leading=10)
+    st_th = ParagraphStyle("BTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.8, textColor=colors.white)
+    st_sec = ParagraphStyle("BSec", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, textColor=c_slate, spaceBefore=8, spaceAfter=4)
+
+    iva_pct = int(resumen_bom.get("iva_pct", 19))
+    mult_iva = 1.0 + (iva_pct / 100.0)
+
+    story = [
+        _pdf_header_sergem(
+            "SOLICITUD DE COMPRA DE TELAS Y ORDEN DE CONFECCIÓN",
+            f"SERGEM MENSAJERÍA S.A.S. | Fecha: {date.today().strftime('%d/%m/%Y')} | Elaborado por: {usuario_nombre}",
+            7.54
+        ),
+        Spacer(1, 8)
+    ]
+
+    # Resumen Proveedores
+    story.append(Paragraph("1. RESUMEN DE COMPRA POR PROVEEDOR (BELLATELA + DISTRIDOSE)", st_sec))
+    rows_p = [[Paragraph(h, st_th) for h in ["Proveedor", "Concepto", "Neto a Pedir", "Rollos", "Subtotal Sin IVA", f"Total Con IVA ({iva_pct}%)"]]]
+    prov_items = [
+        ("BELLATELA S.A.S.", "Oxford Camisero Celeste", f"{resumen_bom['ox_neto']:.2f} m", str(resumen_bom["rollos_ox"]), resumen_bom["ox_sub"]),
+        ("BELLATELA S.A.S.", "Minimatt Pluss Turqui", f"{resumen_bom['mm_neto']:.2f} m", str(resumen_bom["rollos_mm"]), resumen_bom["mm_sub"]),
+        ("DISTRIDOSE S.A.S.", "Maquila Camisa / Blusa", f"{int(resumen_bom['und_cam'])} und", "-", resumen_bom["maq_cam_sub"]),
+        ("DISTRIDOSE S.A.S.", "Maquila Pantalón", f"{int(resumen_bom['und_pan'])} und", "-", resumen_bom["maq_pan_sub"]),
+    ]
+    tot_sub = 0.0
+    for pn, conc, net_s, rol_s, sub_v in prov_items:
+        tot_sub += sub_v
+        rows_p.append([
+            Paragraph(limpiar_texto_pdf(pn), st_bold),
+            Paragraph(limpiar_texto_pdf(conc), st_cell),
+            Paragraph(f"<b>{net_s}</b>", st_bold),
+            Paragraph(rol_s, st_cell),
+            Paragraph(fmt_cop(sub_v), st_cell),
+            Paragraph(f"<b>{fmt_cop(sub_v * mult_iva)}</b>", st_bold),
+        ])
+    rows_p.append([
+        Paragraph("<b>TOTAL PRESUPUESTO LOTE</b>", st_bold), "", "", "",
+        Paragraph(f"<b>{fmt_cop(tot_sub)}</b>", st_bold),
+        Paragraph(f"<b>{fmt_cop(tot_sub * mult_iva)}</b>", st_bold),
+    ])
+    t_p = Table(rows_p, colWidths=[1.35*inch, 1.85*inch, 1.00*inch, 0.54*inch, 1.35*inch, 1.45*inch])
+    t_p.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), c_red),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, c_zebra]),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
+        ("GRID", (0, 0), (-1, -1), 0.35, c_border),
+        ("ALIGN", (2, 0), (3, -1), "CENTER"),
+        ("ALIGN", (4, 1), (5, -1), "RIGHT"),
+        ("PADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(t_p)
+
+    # Detalle por talla
+    story.append(Spacer(1, 6))
+    story.append(Paragraph("2. DETALLE DE CONSUMO DE TELA Y CORTE POR TALLA", st_sec))
+    rows_d = [[Paragraph(h, st_th) for h in ["Descripción", "Talla", "Tela", "Tela x Und (m)", "Pedido (Und)", "Tela Total (m)", "Costo Total (Sin IVA)"]]]
+    for _, r in df_bom_sel.iterrows():
+        rows_d.append([
+            Paragraph(limpiar_texto_pdf(r["DESCRIPCION"]), st_bold if r["DESCRIPCION"] == "PROTECTOR DE CAMISA" else st_cell),
+            Paragraph(limpiar_texto_pdf(r["TALLA"]), st_cell),
+            Paragraph(limpiar_texto_pdf(r["TIPO_TELA"]), st_cell),
+            Paragraph(f"{float(r['CANT_TELA_UND']):.2f}", st_cell),
+            Paragraph(f"<b>{int(r['PEDIDO_TOTAL'])}</b>", st_bold),
+            Paragraph(f"<b>{float(r['TELA_TOTAL']):.2f}</b>", st_bold),
+            Paragraph(fmt_cop(r["COSTO_TOTAL_SIN_IVA"]), st_cell),
+        ])
+    t_d = Table(rows_d, colWidths=[2.05*inch, 0.58*inch, 0.85*inch, 0.95*inch, 0.85*inch, 0.95*inch, 1.31*inch], repeatRows=1)
+    t_d.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), c_slate),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_zebra]),
+        ("GRID", (0, 0), (-1, -1), 0.35, c_border),
+        ("ALIGN", (1, 0), (5, -1), "CENTER"),
+        ("ALIGN", (6, 1), (6, -1), "RIGHT"),
+        ("PADDING", (0, 0), (-1, -1), 3.5),
+    ]))
+    story.append(t_d)
+    story.append(Spacer(1, 28))
+
+    firmas = Table([[
+        Paragraph("______________________________<br/><b>Solicitado por</b>", st_cell),
+        Paragraph("______________________________<br/><b>Aprobado por Gerencia</b>", st_cell)
+    ]], colWidths=[3.77*inch, 3.77*inch])
+    firmas.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
+    story.append(firmas)
+
+    doc.build(story)
+    return buf.getvalue()
+
 def _hoy_str_py():
     return date.today().strftime("%Y-%m-%d")
 
@@ -2415,7 +2731,9 @@ defaults_ss = {
     "ultimo_aviso_compra": None,
     "dev_form_nonce": 0,
     "ultimo_aviso_dev": None,
-    "dev_prefill": {}
+    "dev_prefill": {},
+    "bom_cantidades": {},
+    "bom_editor_nonce": 0
 }
 for k, v in defaults_ss.items():
     if k not in st.session_state:
@@ -2629,59 +2947,13 @@ def render_tab_tablero():
         }
     )
 
-    # Exportación gerencial (Excel + PDF ahora incluyen Cuadro de Costos Unitarios y Kits)
-    iva_def = float(PARAMS.get("IVA_DEFECTO_PCT", 19) or 19)
-    ce1, ce2 = st.columns(2)
-    with ce1:
-        if OPENPYXL_OK:
-            xlsx_data = generar_informe_gerencial_excel(df_sku, df_kar, user["nombre"], iva_pct=iva_def)
-            st.download_button(
-                "📗 Exportar Informe Gerencial + Costos a Excel (.XLSX)",
-                data=xlsx_data,
-                file_name=f"INVENTARIO_DOTACION_SERGEM_{date.today().strftime('%Y%m%d')}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-                use_container_width=True
-            )
-    with ce2:
-        if REPORTLAB_OK:
-            pdf_data = generar_informe_gerencial_pdf(df_sku, user["nombre"], iva_pct=iva_def)
-            st.download_button(
-                "📕 Exportar Reporte de Costos, Alertas y Valorización (.PDF)",
-                data=pdf_data,
-                file_name=f"REPORTE_COSTOS_Y_ALERTAS_SERGEM_{date.today().strftime('%Y%m%d')}.pdf",
-                mime="application/pdf",
-                use_container_width=True
-            )
-
-    # Cuadro ejecutivo en vivo de Costos Unitarios por Prenda + Resumen listo para WhatsApp
-    with st.expander("💰 Cuadro de Costos Unitarios por Prenda y Kit (Listo para Gerencia / WhatsApp)", expanded=False):
-        grp_cos_ui, kits_cos_ui = _construir_resumen_costos_prendas(df_sku, iva_pct=iva_def)
-        if grp_cos_ui.empty:
-            st.info("Aún no hay prendas con costo cargado.")
-        else:
-            st.dataframe(
-                grp_cos_ui[["CATEGORIA", "LINEA_COSTO", "UNIDAD", "COSTO_SIN_IVA", "COSTO_CON_IVA", "LEAD_TIME", "STOCK_NUEVO", "PROVEEDOR"]],
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "CATEGORIA": "Categoría",
-                    "LINEA_COSTO": "Prenda / Artículo",
-                    "UNIDAD": "Und",
-                    "COSTO_SIN_IVA": st.column_config.NumberColumn("Costo Unit. Sin IVA", format="$%d"),
-                    "COSTO_CON_IVA": st.column_config.NumberColumn(f"Costo Unit. Con IVA ({int(iva_def)}%)", format="$%d"),
-                    "LEAD_TIME": st.column_config.NumberColumn("Entrega (días)"),
-                    "STOCK_NUEVO": st.column_config.NumberColumn("Stock Nuevo"),
-                    "PROVEEDOR": "Proveedor"
-                }
-            )
-            if kits_cos_ui:
-                st.markdown("**📦 Costo Kit Completo por Colaborador:**")
-                for k in kits_cos_ui:
-                    st.markdown(f"- **{k['kit']}:** `{fmt_cop(k['sin_iva'])}` sin IVA &nbsp;|&nbsp; **`{fmt_cop(k['con_iva'])}`** con IVA ({int(iva_def)}%)")
-
-            st.caption("📋 Copia este resumen en 1 clic (ícono superior derecho del recuadro) para enviarlo por WhatsApp:")
-            st.code(generar_texto_costos_whatsapp(df_sku, iva_pct=iva_def), language="markdown")
+    st.download_button(
+        "📥 Descargar Existencias Filtradas (.CSV)",
+        data=df_v[cols_ver].to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"EXISTENCIAS_SERGEM_{date.today().strftime('%Y%m%d')}.csv",
+        mime="text/csv",
+        key="tb_dl_csv"
+    )
 
     st.divider()
     g1, g2 = st.columns(2, gap="large")
@@ -2701,19 +2973,15 @@ def render_tab_tablero():
 # PESTAÑA EJECUTIVA: COSTOS Y REPORTES GERENCIALES (DOÑA YESENIA / GERENCIA)
 # ==============================================================================
 def render_tab_gerencia_costos():
-    st.subheader("💼 Centro de Costos y Reportes Ejecutivos (Gerencia)")
-    st.caption(
-        "Consulta clara de costos unitarios, explicación del modelo Tela + Maquila vs. Prenda Terminada, "
-        "simulador de presupuestos, gasto por cliente y exportación de informes ejecutivos."
-    )
+    st.subheader("💼 Costos Unitarios y Reportes Ejecutivos")
 
     iva_def = float(PARAMS.get("IVA_DEFECTO_PCT", 19) or 19)
     mult_iva = 1.0 + (iva_def / 100.0)
 
     c_v1, c_v2 = st.columns([1.6, 1.4])
     modo_iva = c_v1.radio(
-        "Mostrar valores en tarjetas y simulador:",
-        [f"Con IVA ({int(iva_def)}%) — Flujo de Caja", "Sin IVA — Base Contable (NIIF)"],
+        "Ver valores en tarjetas:",
+        [f"Con IVA ({int(iva_def)}%) — Flujo de Caja", "Sin IVA — Base Contable"],
         horizontal=True,
         key="ger_modo_iva"
     )
@@ -2729,7 +2997,7 @@ def render_tab_gerencia_costos():
     df_exp = _construir_explicacion_costos_gerencia(df_sku, iva_pct=iva_def)
     grp_cos, kits_cos = _construir_resumen_costos_prendas(df_sku, iva_pct=iva_def, filtro_alcance=alcance_filtro)
 
-    # 1. TARJETAS EJECUTIVAS DE COSTOS UNITARIOS CLAVE (LECTURA EN 3 SEGUNDOS)
+    # Tarjetas KPI de Costos Unitarios
     def _val_tarjeta(prenda_substr):
         sub = df_exp[df_exp["PRENDA"].str.contains(prenda_substr, case=False, na=False)]
         if sub.empty:
@@ -2747,7 +3015,7 @@ def render_tab_gerencia_costos():
     with tc1:
         v_p = cam_c if ver_con_iva else cam_s
         v_s = f"Sin IVA: {fmt_cop(cam_s)}" if ver_con_iva else f"Con IVA: {fmt_cop(cam_c)}"
-        st.markdown(f"""<div class="kpi-card dark"><div class="kpi-title">👕 Camisa Operativa ({etq_iva})</div><div class="kpi-value">{fmt_cop(v_p)}</div><div class="kpi-sub">{v_s} · Tela + Maquila (30d)</div></div>""", unsafe_allow_html=True)
+        st.markdown(f"""<div class="kpi-card dark"><div class="kpi-title">👕 Camisa Operativa ({etq_iva})</div><div class="kpi-value">{fmt_cop(v_p)}</div><div class="kpi-sub">{v_s} · Entrega 30d</div></div>""", unsafe_allow_html=True)
     with tc2:
         v_p = pcp_c if ver_con_iva else pcp_s
         v_m = pmq_c if ver_con_iva else pmq_s
@@ -2755,19 +3023,18 @@ def render_tab_gerencia_costos():
     with tc3:
         v_p = bbj_c if ver_con_iva else bbj_s
         v_s = f"Sin IVA: {fmt_cop(bbj_s)}" if ver_con_iva else f"Con IVA: {fmt_cop(bbj_c)}"
-        st.markdown(f"""<div class="kpi-card emerald"><div class="kpi-title">🥾 Bota Caña Baja ({etq_iva})</div><div class="kpi-value">{fmt_cop(v_p)}</div><div class="kpi-sub">{v_s} · Dotakondor (3-5d)</div></div>""", unsafe_allow_html=True)
+        st.markdown(f"""<div class="kpi-card emerald"><div class="kpi-title">🥾 Bota Caña Baja ({etq_iva})</div><div class="kpi-value">{fmt_cop(v_p)}</div><div class="kpi-sub">{v_s} · Entrega 3-5d</div></div>""", unsafe_allow_html=True)
     with tc4:
         v_p = bal_c if ver_con_iva else bal_s
         v_s = f"Sin IVA: {fmt_cop(bal_s)}" if ver_con_iva else f"Con IVA: {fmt_cop(bal_c)}"
-        st.markdown(f"""<div class="kpi-card"><div class="kpi-title">🥾 Bota Alta 8" ({etq_iva})</div><div class="kpi-value">{fmt_cop(v_p)}</div><div class="kpi-sub">{v_s} · Dotakondor (3-5d)</div></div>""", unsafe_allow_html=True)
+        st.markdown(f"""<div class="kpi-card"><div class="kpi-title">🥾 Bota Alta 8" ({etq_iva})</div><div class="kpi-value">{fmt_cop(v_p)}</div><div class="kpi-sub">{v_s} · Entrega 3-5d</div></div>""", unsafe_allow_html=True)
 
-    # Tarjetas de Kits Completos por Colaborador
     if kits_cos:
         st.write("")
         kc_cols = st.columns(len(kits_cos))
         for idx_k, k in enumerate(kits_cos):
             vp_k = k["con_iva"] if ver_con_iva else k["sin_iva"]
-            vs_k = f"Sin IVA: {fmt_cop(k['sin_iva'])} | Ref. 100% Maquila: {fmt_cop(k['con_iva_maquila'])}" if ver_con_iva else f"Con IVA: {fmt_cop(k['con_iva'])} | Ref. 100% Maquila: {fmt_cop(k['sin_iva_maquila'])}"
+            vs_k = f"Sin IVA: {fmt_cop(k['sin_iva'])} · Ref. 100% Maquila: {fmt_cop(k['con_iva_maquila'])}" if ver_con_iva else f"Con IVA: {fmt_cop(k['con_iva'])} · Ref. 100% Maquila: {fmt_cop(k['sin_iva_maquila'])}"
             with kc_cols[idx_k]:
                 st.markdown(
                     f"""<div class="kpi-card amber"><div class="kpi-title">📦 {k['kit']}</div>"""
@@ -2778,86 +3045,66 @@ def render_tab_gerencia_costos():
 
     st.divider()
 
-    # 2. EXPLICACIÓN TRANSPARENTE DE CÓMO SE FORMA CADA COSTO
-    st.markdown("#### 1️⃣ ¿Cómo se compone el costo de cada prenda? (Tela + Maquila vs. Terminado)")
-    st.info(
-        "🧵 **Cómo funciona la compra de ropa operativa en SERGEM:** **Bellatela S.A.S.** vende la tela en rollos (Oxford para camisa y Minimatt para pantalón) "
-        "y **Distridose S.A.S.** realiza el corte y confección (maquila). Por eso cada prenda suma **Tela + Confección**. "
-        "Cuando se compra el **Pantalón Ribete terminado** a Distridose ($32.500 sin IVA), cuesta **+51,4% ($11.036 más)** que producirlo en maquila ($21.464)."
-    )
-    st.dataframe(
-        df_exp,
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "PRENDA": st.column_config.TextColumn("Prenda / Modalidad", width="medium"),
-            "MODALIDAD": st.column_config.TextColumn("Esquema", width="small"),
-            "COMPOSICION": st.column_config.TextColumn("Desglose y Proveedores", width="large"),
-            "COSTO_SIN_IVA": st.column_config.NumberColumn("Sin IVA ($)", format="$%d"),
-            "IVA": st.column_config.NumberColumn(f"IVA {int(iva_def)}% ($)", format="$%d"),
-            "COSTO_CON_IVA": st.column_config.NumberColumn("Con IVA ($)", format="$%d"),
-            "ENTREGA": st.column_config.TextColumn("Entrega"),
-            "STOCK": st.column_config.NumberColumn("Stock Bodega"),
-        }
-    )
-
-    if alcance_filtro != "Solo Operativo" and not grp_cos.empty:
-        with st.expander(f"📋 Detalle de líneas costeadas ({alcance_filtro})", expanded=False):
+    # Tabla principal de Costos Unitarios (sin bloques de texto largos)
+    st.markdown("#### 🏷️ Costos Unitarios por Prenda")
+    if alcance_filtro == "Solo Administrativo":
+        if grp_cos.empty:
+            st.info("No hay prendas administrativas costeadas actualmente.")
+        else:
             st.dataframe(
-                grp_cos[["CATEGORIA", "LINEA_COSTO", "UNIDAD", "COSTO_SIN_IVA", "COSTO_CON_IVA", "LEAD_TIME", "STOCK_NUEVO", "PROVEEDOR"]],
-                use_container_width=True,
-                hide_index=True,
+                grp_cos[["CATEGORIA", "LINEA_COSTO", "UNIDAD", "COSTO_SIN_IVA", "IVA_VALOR", "COSTO_CON_IVA", "LEAD_TIME", "STOCK_NUEVO", "PROVEEDOR"]],
+                use_container_width=True, hide_index=True,
                 column_config={
-                    "COSTO_SIN_IVA": st.column_config.NumberColumn("Sin IVA", format="$%d"),
-                    "COSTO_CON_IVA": st.column_config.NumberColumn("Con IVA", format="$%d"),
+                    "COSTO_SIN_IVA": st.column_config.NumberColumn("Sin IVA ($)", format="$%d"),
+                    "IVA_VALOR": st.column_config.NumberColumn(f"IVA {int(iva_def)}% ($)", format="$%d"),
+                    "COSTO_CON_IVA": st.column_config.NumberColumn("Con IVA ($)", format="$%d"),
                 }
             )
+    else:
+        st.dataframe(
+            df_exp,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "PRENDA": st.column_config.TextColumn("Prenda / Modalidad", width="medium"),
+                "MODALIDAD": st.column_config.TextColumn("Esquema", width="small"),
+                "COMPOSICION": st.column_config.TextColumn("Desglose y Proveedores", width="large"),
+                "COSTO_SIN_IVA": st.column_config.NumberColumn("Sin IVA ($)", format="$%d"),
+                "IVA": st.column_config.NumberColumn(f"IVA {int(iva_def)}% ($)", format="$%d"),
+                "COSTO_CON_IVA": st.column_config.NumberColumn("Con IVA ($)", format="$%d"),
+                "ENTREGA": st.column_config.TextColumn("Entrega"),
+                "STOCK": st.column_config.NumberColumn("Stock"),
+            }
+        )
 
     st.divider()
 
-    # 3. SIMULADOR DE PRESUPUESTO DE DOTACIÓN + CAPITAL INMOVILIZADO
-    col_sim, col_hue = st.columns([1.2, 1.1], gap="large")
+    # Capital Inmovilizado (tallas hueso) + Consumo por CENCO (solo si hay actas con costo)
+    df_huesos, u_huesos, val_huesos = _calcular_capital_inmovilizado(df_sku)
+    val_bodega = float(df_sku["VALOR_STOCK_NUEVO"].sum()) if not df_sku.empty else 0.0
 
-    with col_sim:
-        st.markdown("#### 2️⃣ Simulador de Presupuesto (Ingresos o Dotación de Ley)")
-        st.caption("Calcula al instante cuánto cuesta dotar un grupo de colaboradores (2 camisas + 2 pantalones + 1 par de botas c/u):")
-        s1, s2, s3 = st.columns(3)
-        n_kit_baja = s1.number_input("Colaboradores (Bota Baja)", min_value=0, max_value=500, value=5, step=1, key="sim_kb")
-        n_kit_alta = s2.number_input('Colaboradores (Bota Alta 8")', min_value=0, max_value=500, value=5, step=1, key="sim_ka")
-        base_pan_sim = s3.selectbox("Costo Pantalón a simular", ["Promedio Bodega (CPP)", "Maquila Planificada"], key="sim_pan")
+    hay_consumo_actas = False
+    df_ac_num = pd.DataFrame()
+    if not df_act.empty and "COSTO_TOTAL" in df_act.columns:
+        df_ac_num = df_act.copy()
+        df_ac_num["COSTO_TOTAL"] = pd.to_numeric(df_ac_num["COSTO_TOTAL"], errors="coerce").fillna(0)
+        df_ac_num["TOTAL_PRENDAS"] = pd.to_numeric(df_ac_num["TOTAL_PRENDAS"], errors="coerce").fillna(0)
+        hay_consumo_actas = (df_ac_num["COSTO_TOTAL"].sum() > 0)
 
-        p_pan_sim = pcp_s if "Promedio" in base_pan_sim else pmq_s
-        sub_baja = n_kit_baja * (2 * cam_s + 2 * p_pan_sim + bbj_s)
-        sub_alta = n_kit_alta * (2 * cam_s + 2 * p_pan_sim + bal_s)
-        tot_sim_sin = sub_baja + sub_alta
-        tot_sim_iva = round(tot_sim_sin * (iva_def / 100.0))
-        tot_sim_con = tot_sim_sin + tot_sim_iva
-        tot_pers = int(n_kit_baja + n_kit_alta)
+    if hay_consumo_actas:
+        c_h, c_c = st.columns(2, gap="large")
+    else:
+        c_h = st.container()
+        c_c = None
 
-        st.markdown(f"""
-        <div style="background:#FFFFFF; border:1px solid #CBD5E1; border-left:5px solid #D90429; border-radius:8px; padding:12px 16px; margin-top:6px;">
-            <div style="font-size:0.85rem; color:#475569; margin-bottom:4px;">
-                <b>Total personal simulado:</b> {tot_pers} colaborador(es) ({tot_pers*2} camisas · {tot_pers*2} pantalones · {tot_pers} pares de botas)
-            </div>
-            <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; margin-top:6px;">
-                <div><span style="font-size:0.75rem; color:#64748B;">SUBTOTAL SIN IVA</span><br><b style="font-size:1.15rem; color:#0F172A;">{fmt_cop(tot_sim_sin)}</b></div>
-                <div><span style="font-size:0.75rem; color:#64748B;">IVA ({int(iva_def)}%)</span><br><b style="font-size:1.15rem; color:#475569;">{fmt_cop(tot_sim_iva)}</b></div>
-                <div><span style="font-size:0.75rem; color:#D90429; font-weight:700;">TOTAL CON IVA (CAJA)</span><br><b style="font-size:1.25rem; color:#D90429;">{fmt_cop(tot_sim_con)}</b></div>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    with col_hue:
-        st.markdown("#### 3️⃣ Alerta de Capital Inmovilizado (Tallas Hueso)")
-        df_huesos, u_huesos, val_huesos = _calcular_capital_inmovilizado(df_sku)
-        val_bodega = float(df_sku["VALOR_STOCK_NUEVO"].sum()) if not df_sku.empty else 0.0
+    with c_h:
+        st.markdown("#### 🧊 Capital Inmovilizado (Tallas de Baja Rotación)")
         if df_huesos.empty:
-            st.success("🎉 No se detecta capital inmovilizado en tallas de baja rotación.")
+            st.success("🎉 Sin capital inmovilizado en tallas de baja rotación.")
         else:
             pct_hue = (val_huesos / val_bodega * 100.0) if val_bodega > 0 else 0.0
             st.warning(
-                f"🧊 Hay **{u_huesos:,} prendas** en tallas de baja rotación equivalentes a **{fmt_cop(val_huesos)} sin IVA** "
-                f"(**{pct_hue:.1f}%** de la valorización actual). Recomendación: frenar compras en estas tallas."
+                f"**{u_huesos:,} prendas** quietas equivalentes a **{fmt_cop(val_huesos)} sin IVA** ({pct_hue:.1f}% del inventario)."
             )
             st.dataframe(
                 df_huesos[["SKU", "PRENDA", "TALLA", "STOCK_NUEVO", "DEMANDA_MENSUAL_EST", "VALOR_STOCK_NUEVO"]],
@@ -2870,35 +3117,25 @@ def render_tab_gerencia_costos():
                 }
             )
 
-    # 4. GASTO REAL ENTREGADO POR CLIENTE (CENCO) Y CIUDAD
-    if not df_act.empty and "COSTO_TOTAL" in df_act.columns:
-        df_ac_num = df_act.copy()
-        df_ac_num["COSTO_TOTAL"] = pd.to_numeric(df_ac_num["COSTO_TOTAL"], errors="coerce").fillna(0)
-        df_ac_num["TOTAL_PRENDAS"] = pd.to_numeric(df_ac_num["TOTAL_PRENDAS"], errors="coerce").fillna(0)
-        if df_ac_num["COSTO_TOTAL"].sum() > 0:
-            st.divider()
-            st.markdown("#### 4️⃣ Consumo Real de Dotación Entregada por Cliente (CENCO) y Ciudad")
-            gc1, gc2 = st.columns(2, gap="large")
-            with gc1:
-                grp_cli = df_ac_num.groupby("CLIENTE_CENCO", as_index=False).agg(
-                    ACTAS=("ID_ACTA", "count"),
-                    PRENDAS=("TOTAL_PRENDAS", "sum"),
-                    COSTO_SIN_IVA=("COSTO_TOTAL", "sum")
-                ).sort_values(by="COSTO_SIN_IVA", ascending=False)
-                st.dataframe(
-                    grp_cli,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={"COSTO_SIN_IVA": st.column_config.NumberColumn("Costo Entregado (Sin IVA)", format="$%d")}
-                )
-            with gc2:
-                grp_ciu = df_ac_num.groupby("CIUDAD", as_index=False)["COSTO_TOTAL"].sum().sort_values(by="COSTO_TOTAL", ascending=False)
-                st.bar_chart(grp_ciu.set_index("CIUDAD")["COSTO_TOTAL"])
+    if c_c is not None:
+        with c_c:
+            st.markdown("#### 🏢 Consumo Entregado por Cliente (CENCO)")
+            grp_cli = df_ac_num.groupby("CLIENTE_CENCO", as_index=False).agg(
+                ACTAS=("ID_ACTA", "count"),
+                PRENDAS=("TOTAL_PRENDAS", "sum"),
+                COSTO_SIN_IVA=("COSTO_TOTAL", "sum")
+            ).sort_values(by="COSTO_SIN_IVA", ascending=False)
+            st.dataframe(
+                grp_cli,
+                use_container_width=True,
+                hide_index=True,
+                column_config={"COSTO_SIN_IVA": st.column_config.NumberColumn("Costo Sin IVA", format="$%d")}
+            )
 
     st.divider()
 
-    # 5. CENTRO DE REPORTES PROFESIONALES (PDF + EXCEL + WHATSAPP)
-    st.markdown("#### 5️⃣ Centro de Descarga de Reportes Ejecutivos")
+    # Único Centro de Reportes Ejecutivos (PDF + Excel + WhatsApp opcional colapsado)
+    st.markdown("#### 📥 Reportes Ejecutivos")
     rp1, rp2 = st.columns(2)
     with rp1:
         if REPORTLAB_OK:
@@ -2924,8 +3161,8 @@ def render_tab_gerencia_costos():
                 key="ger_dl_xls"
             )
 
-    st.caption("📋 Resumen ejecutivo listo para copiar en 1 clic (ícono superior derecho) y enviar por WhatsApp a Gerencia:")
-    st.code(generar_texto_costos_whatsapp(df_sku, iva_pct=iva_def), language="markdown")
+    with st.expander("💬 Copiar Resumen de Costos para WhatsApp", expanded=False):
+        st.code(generar_texto_costos_whatsapp(df_sku, iva_pct=iva_def), language="markdown")
 
 # ==============================================================================
 # PESTAÑA 2: ENTREGAS DE DOTACIÓN Y GENERACIÓN DE ACTA (.DOCX) + RÓTULO DESPACHO
@@ -4381,107 +4618,347 @@ def render_tab_custodia():
             st.caption("Completa Ciudad Destino, Nombre y Cédula para habilitar la descarga del rótulo.")
 
 # ==============================================================================
-# PESTAÑA 6: REQUISICIONES DE COMPRA (AUTOMÁTICAS DESDE ROP)
+# PESTAÑA 6: REQUISICIONES DE COMPRA (ROP + PLANIFICADOR TELAS Y MAQUILA)
 # ==============================================================================
 def render_tab_requisiciones():
-    st.subheader("📝 Requisiciones de Compra Basadas en Punto de Reorden (ROP)")
+    st.subheader("📝 Requisiciones de Compra y Planificación de Telas / Confección")
+    sub_rop, sub_bom = st.tabs([
+        "📋 Requisición Estándar (ROP) y Aprobaciones",
+        "🧵 Planificador de Telas (Bellatela) y Confección (Distridose)"
+    ])
 
-    st.markdown("#### 1️⃣ Generador Automático de Requisición (SKUs bajo Punto de Reorden)")
-    df_rop = df_sku[df_sku["SUGERIDO_PEDIR"] > 0].copy()
-    if df_rop.empty:
-        st.success("🎉 Ningún SKU está por debajo del Punto de Reorden en este momento.")
-    else:
-        st.warning(f"🚨 Hay **{len(df_rop)} SKUs** por debajo o iguales a su Punto de Reorden. Ajusta las cantidades que deseas pedir en la tabla:")
-        df_edit_in = df_rop[["SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN", "SUGERIDO_PEDIR", "ULTIMO_COSTO", "COSTO_PROMEDIO"]].copy()
-        df_edit_in["COSTO_REF"] = df_edit_in.apply(lambda r: r["ULTIMO_COSTO"] if r["ULTIMO_COSTO"] > 0 else r["COSTO_PROMEDIO"], axis=1)
-        df_edit_in["INCLUIR"] = True
-        df_edit_in["CANT_PEDIR"] = df_edit_in["SUGERIDO_PEDIR"].astype(int)
+    # --------------------------------------------------------------------------
+    # SUB-TAB 1: REQUISICIÓN ESTÁNDAR (ROP) + BANDEJA DE APROBACIÓN
+    # --------------------------------------------------------------------------
+    with sub_rop:
+        st.markdown("#### 1️⃣ Generador Automático de Requisición (SKUs bajo Punto de Reorden)")
+        df_rop = df_sku[df_sku["SUGERIDO_PEDIR"] > 0].copy()
+        if df_rop.empty:
+            st.success("🎉 Ningún SKU está por debajo del Punto de Reorden en este momento.")
+        else:
+            st.warning(f"🚨 Hay **{len(df_rop)} SKUs** por debajo o iguales a su Punto de Reorden. Ajusta las cantidades que deseas pedir en la tabla:")
+            df_edit_in = df_rop[["SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN", "SUGERIDO_PEDIR", "ULTIMO_COSTO", "COSTO_PROMEDIO"]].copy()
+            df_edit_in["COSTO_REF"] = df_edit_in.apply(lambda r: r["ULTIMO_COSTO"] if r["ULTIMO_COSTO"] > 0 else r["COSTO_PROMEDIO"], axis=1)
+            df_edit_in["INCLUIR"] = True
+            df_edit_in["CANT_PEDIR"] = df_edit_in["SUGERIDO_PEDIR"].astype(int)
 
-        editado = st.data_editor(
-            df_edit_in[["INCLUIR", "SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN", "CANT_PEDIR", "COSTO_REF"]],
-            use_container_width=True,
-            hide_index=True,
-            disabled=["SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN"],
-            column_config={
-                "INCLUIR": st.column_config.CheckboxColumn("Pedir"),
-                "CANT_PEDIR": st.column_config.NumberColumn("Cant. a Pedir", min_value=0, step=1),
-                "COSTO_REF": st.column_config.NumberColumn("Costo Est. Unit ($)", min_value=0, step=1000, format="$%d")
-            },
-            key="ed_req_rop"
+            editado = st.data_editor(
+                df_edit_in[["INCLUIR", "SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN", "CANT_PEDIR", "COSTO_REF"]],
+                use_container_width=True,
+                hide_index=True,
+                disabled=["SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN"],
+                column_config={
+                    "INCLUIR": st.column_config.CheckboxColumn("Pedir"),
+                    "CANT_PEDIR": st.column_config.NumberColumn("Cant. a Pedir", min_value=0, step=1),
+                    "COSTO_REF": st.column_config.NumberColumn("Costo Est. Unit ($)", min_value=0, step=1000, format="$%d")
+                },
+                key="ed_req_rop"
+            )
+
+            sel_pedir = editado[(editado["INCLUIR"] == True) & (editado["CANT_PEDIR"] > 0)]
+            tot_u_req = int(sel_pedir["CANT_PEDIR"].sum()) if not sel_pedir.empty else 0
+            tot_v_req = float((sel_pedir["CANT_PEDIR"] * sel_pedir["COSTO_REF"]).sum()) if not sel_pedir.empty else 0
+
+            r1, r2, r3 = st.columns([1.4, 1.0, 1.6])
+            prov_sug = r1.selectbox("Proveedor Sugerido", df_prv["RAZON_SOCIAL"].tolist() if not df_prv.empty else ["Por Definir"], key="req_prov_sug")
+            prio_req = r2.selectbox("Prioridad", ["URGENTE", "ALTA", "NORMAL"], key="req_prio")
+            obs_req = r3.text_input("Justificación / Observaciones", value="Reposición automática por Punto de Reorden (ROP)", key="req_obs")
+
+            st.info(f"📋 **Resumen borrador:** `{len(sel_pedir)}` SKUs · **`{tot_u_req:,}` unidades** · Presupuesto estimado: **`{fmt_cop(tot_v_req)}`**")
+
+            if st.button("📨 Crear Requisición y Enviar a Aprobación de Gerencia", type="primary", disabled=sel_pedir.empty, key="btn_crear_req_rop"):
+                items_req = []
+                for _, rr in sel_pedir.iterrows():
+                    items_req.append({
+                        "sku": rr["SKU"], "prenda": f"{rr['PRENDA']} ({rr['GENERO']})", "talla": str(rr["TALLA"]),
+                        "stock_actual": int(rr["STOCK_NUEVO"]), "rop": int(rr["PUNTO_REORDEN"]),
+                        "cantidad": int(rr["CANT_PEDIR"]), "costo_estimado": float(rr["COSTO_REF"])
+                    })
+                try:
+                    res = enviar_post_inv({
+                        "action": "crear_requisicion",
+                        "actor": user["nombre"],
+                        "prioridad": prio_req,
+                        "proveedor_sugerido": prov_sug,
+                        "total_unidades": tot_u_req,
+                        "costo_estimado": round(tot_v_req),
+                        "observaciones": obs_req.strip(),
+                        "items": items_req
+                    }, "⏳ Creando requisición de compra...")
+                    limpiar_cache()
+                    st.success(f"✅ Requisición **{res['id_requisicion']}** creada y lista para aprobación de Don José.")
+                    time.sleep(1.2)
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Error creando requisición: {e}")
+
+        st.divider()
+        st.markdown("#### 2️⃣ Bandeja de Requisiciones, Aprobación (Gerencia) y Descarga PDF")
+        if df_req.empty:
+            st.info("No hay requisiciones generadas aún.")
+        else:
+            cols_rq = [c for c in ["ID_REQ_COMPRA", "FECHA_SOLICITUD", "SOLICITADO_POR", "PRIORIDAD", "PROVEEDOR_SUGERIDO", "TOTAL_UNIDADES_SOLIC", "UNIDADES_RECIBIDAS", "COSTO_ESTIMADO", "ESTADO", "APROBADO_POR"] if c in df_req.columns]
+            st.dataframe(df_req[cols_rq].iloc[::-1], use_container_width=True, hide_index=True)
+
+            req_sel = st.selectbox("Seleccione Requisición para ver PDF o Aprobar:", df_req["ID_REQ_COMPRA"].iloc[::-1].tolist(), key="sel_req_ver")
+            row_rq = df_req[df_req["ID_REQ_COMPRA"] == req_sel].iloc[0].to_dict()
+
+            b_pdf, b_apr, b_rec = st.columns([1.4, 1, 1])
+            with b_pdf:
+                if REPORTLAB_OK:
+                    pdf_rq = generar_pdf_requisicion(row_rq)
+                    st.download_button(
+                        f"📕 Descargar Requisición {req_sel} (.PDF)",
+                        data=pdf_rq,
+                        file_name=f"REQUISICION_{req_sel}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True
+                    )
+            if "aprobar_req" in permisos and row_rq.get("ESTADO") == "PENDIENTE APROBACION":
+                if b_apr.button("✅ Aprobar Requisición", type="primary", use_container_width=True):
+                    enviar_post_inv({"action": "actualizar_requisicion", "actor": user["nombre"], "id_requisicion": req_sel, "estado": "APROBADA"}, "⏳ Aprobando requisición...")
+                    limpiar_cache()
+                    st.success(f"✅ Requisición {req_sel} APROBADA.")
+                    time.sleep(1)
+                    st.rerun()
+                if b_rec.button("❌ Rechazar", use_container_width=True):
+                    enviar_post_inv({"action": "actualizar_requisicion", "actor": user["nombre"], "id_requisicion": req_sel, "estado": "RECHAZADA"}, "⏳ Rechazando requisición...")
+                    limpiar_cache()
+                    st.warning(f"Requisición {req_sel} marcada como RECHAZADA.")
+                    time.sleep(1)
+                    st.rerun()
+
+    # --------------------------------------------------------------------------
+    # SUB-TAB 2: PLANIFICADOR DE TELAS (BELLATELA) + CONFECCIÓN (DISTRIDOSE)
+    # --------------------------------------------------------------------------
+    with sub_bom:
+        st.caption(
+            "Calcula automáticamente los metros y rollos de tela a pedir a **Bellatela S.A.S.** (incluyendo protector de camisa 0,06 m) "
+            "y el costo de corte y confección con **Distridose S.A.S.** por talla."
         )
 
-        sel_pedir = editado[(editado["INCLUIR"] == True) & (editado["CANT_PEDIR"] > 0)]
-        tot_u_req = int(sel_pedir["CANT_PEDIR"].sum()) if not sel_pedir.empty else 0
-        tot_v_req = float((sel_pedir["CANT_PEDIR"] * sel_pedir["COSTO_REF"]).sum()) if not sel_pedir.empty else 0
+        iva_def = float(PARAMS.get("IVA_DEFECTO_PCT", 19) or 19)
+        mult_iva = 1.0 + (iva_def / 100.0)
+        b_nonce = st.session_state.get("bom_editor_nonce", 0)
 
-        r1, r2, r3 = st.columns([1.4, 1.0, 1.6])
-        prov_sug = r1.selectbox("Proveedor Sugerido", df_prv["RAZON_SOCIAL"].tolist() if not df_prv.empty else ["Por Definir"], key="req_prov_sug")
-        prio_req = r2.selectbox("Prioridad", ["URGENTE", "ALTA", "NORMAL"], key="req_prio")
-        obs_req = r3.text_input("Justificación / Observaciones", value="Reposición automática por Punto de Reorden (ROP)", key="req_obs")
+        # Acciones rápidas para cargar cantidades desde ROP o empezar en cero
+        ba1, ba2, ba3 = st.columns([1.6, 1.1, 1.3])
+        if ba1.button("⚡ Cargar Cantidades Sugeridas desde ROP", type="primary", use_container_width=True, key="btn_bom_load_rop"):
+            mapa_sug = {}
+            if not df_sku.empty:
+                for _, rs in df_sku.iterrows():
+                    mapa_sug[str(rs["SKU"])] = int(rs.get("SUGERIDO_PEDIR", 0))
+            st.session_state.bom_cantidades = mapa_sug
+            st.session_state.bom_editor_nonce = b_nonce + 1
+            st.rerun()
+        if ba2.button("🧹 Poner Todo en 0", use_container_width=True, key="btn_bom_clear"):
+            st.session_state.bom_cantidades = {}
+            st.session_state.bom_editor_nonce = b_nonce + 1
+            st.rerun()
+        inc_protector = ba3.checkbox("Incluir Protector de Camisa (0,06 m)", value=True, key="bom_inc_prot")
 
-        st.info(f"📋 **Resumen borrador:** `{len(sel_pedir)}` SKUs · **`{tot_u_req:,}` unidades** · Presupuesto estimado: **`{fmt_cop(tot_v_req)}`**")
+        # Parámetros compactos de tarifas y saldo de tela en taller
+        with st.expander("⚙️ Tarifas de Tela, Confección y Saldo en Taller (Editar si cambian precios)", expanded=False):
+            p1, p2, p3, p4 = st.columns(4)
+            precio_ox = p1.number_input("Oxford $/m (Sin IVA)", min_value=0, value=10084, step=100, key="bom_p_ox")
+            precio_mm = p2.number_input("Minimatt $/m (Sin IVA)", min_value=0, value=4202, step=100, key="bom_p_mm")
+            maq_cam = p3.number_input("Maquila Camisa (Sin IVA)", min_value=0, value=15000, step=500, key="bom_m_cam")
+            maq_pan = p4.number_input("Maquila Pantalón (Sin IVA)", min_value=0, value=15500, step=500, key="bom_m_pan")
 
-        if st.button("📨 Crear Requisición y Enviar a Aprobación de Gerencia", type="primary", disabled=sel_pedir.empty):
-            items_req = []
-            for _, rr in sel_pedir.iterrows():
-                items_req.append({
-                    "sku": rr["SKU"], "prenda": f"{rr['PRENDA']} ({rr['GENERO']})", "talla": str(rr["TALLA"]),
-                    "stock_actual": int(rr["STOCK_NUEVO"]), "rop": int(rr["PUNTO_REORDEN"]),
-                    "cantidad": int(rr["CANT_PEDIR"]), "costo_estimado": float(rr["COSTO_REF"])
-                })
-            try:
-                res = enviar_post_inv({
-                    "action": "crear_requisicion",
-                    "actor": user["nombre"],
-                    "prioridad": prio_req,
-                    "proveedor_sugerido": prov_sug,
-                    "total_unidades": tot_u_req,
-                    "costo_estimado": round(tot_v_req),
-                    "observaciones": obs_req.strip(),
-                    "items": items_req
-                }, "⏳ Creando requisición de compra...")
-                limpiar_cache()
-                st.success(f"✅ Requisición **{res['id_requisicion']}** creada y lista para aprobación de Don José.")
-                time.sleep(1.2)
-                st.rerun()
-            except Exception as e:
-                st.error(f"Error creando requisición: {e}")
+            p5, p6, p7, p8 = st.columns(4)
+            saldo_ox = p5.number_input("Saldo Oxford en Taller (m)", min_value=0.0, value=0.0, step=1.0, key="bom_sal_ox")
+            saldo_mm = p6.number_input("Saldo Minimatt en Taller (m)", min_value=0.0, value=0.0, step=1.0, help="Ej: 18,84 m sobrantes de F115973", key="bom_sal_mm")
+            mts_rollo_ox = p7.number_input("Metros / Rollo Oxford", min_value=10.0, value=58.0, step=1.0, key="bom_rol_ox")
+            mts_rollo_mm = p8.number_input("Metros / Rollo Minimatt", min_value=10.0, value=55.0, step=1.0, key="bom_rol_mm")
 
-    st.divider()
-    st.markdown("#### 2️⃣ Bandeja de Requisiciones, Aprobación (Gerencia) y Descarga PDF")
-    if df_req.empty:
-        st.info("No hay requisiciones generadas aún.")
-    else:
-        cols_rq = [c for c in ["ID_REQ_COMPRA", "FECHA_SOLICITUD", "SOLICITADO_POR", "PRIORIDAD", "PROVEEDOR_SUGERIDO", "TOTAL_UNIDADES_SOLIC", "UNIDADES_RECIBIDAS", "COSTO_ESTIMADO", "ESTADO", "APROBADO_POR"] if c in df_req.columns]
-        st.dataframe(df_req[cols_rq].iloc[::-1], use_container_width=True, hide_index=True)
+        # Construir tabla editable con stock actual, ROP y consumo técnico exacto
+        stk_map = {}
+        rop_map = {}
+        if not df_sku.empty:
+            for _, rs in df_sku.iterrows():
+                sk = str(rs["SKU"])
+                stk_map[sk] = int(rs.get("STOCK_NUEVO", 0))
+                rop_map[sk] = int(rs.get("PUNTO_REORDEN", 0))
 
-        req_sel = st.selectbox("Seleccione Requisición para ver PDF o Aprobar:", df_req["ID_REQ_COMPRA"].iloc[::-1].tolist(), key="sel_req_ver")
-        row_rq = df_req[df_req["ID_REQ_COMPRA"] == req_sel].iloc[0].to_dict()
+        cant_prev = st.session_state.get("bom_cantidades", {})
+        filas_bom_in = []
+        for sk, desc, talla, mts_u, tipo_t, tipo_m in BOM_TELAS_CATALOGO:
+            filas_bom_in.append({
+                "SKU": sk,
+                "DESCRIPCION": desc,
+                "TALLA": talla,
+                "STOCK": stk_map.get(sk, 0),
+                "ROP": rop_map.get(sk, 0),
+                "CANT_TELA_UND": float(mts_u),
+                "PEDIDO_TOTAL": int(cant_prev.get(sk, 0)),
+                "TIPO_TELA": tipo_t,
+                "TIPO_MAQUILA": tipo_m
+            })
+        df_bom_in = pd.DataFrame(filas_bom_in)
 
-        b_pdf, b_apr, b_rec = st.columns([1.4, 1, 1])
-        with b_pdf:
-            if REPORTLAB_OK:
-                pdf_rq = generar_pdf_requisicion(row_rq)
-                st.download_button(
-                    f"📕 Descargar Requisición {req_sel} (.PDF)",
-                    data=pdf_rq,
-                    file_name=f"REQUISICION_{req_sel}.pdf",
-                    mime="application/pdf",
-                    use_container_width=True
-                )
-        if "aprobar_req" in permisos and row_rq.get("ESTADO") == "PENDIENTE APROBACION":
-            if b_apr.button("✅ Aprobar Requisición", type="primary", use_container_width=True):
-                enviar_post_inv({"action": "actualizar_requisicion", "actor": user["nombre"], "id_requisicion": req_sel, "estado": "APROBADA"}, "⏳ Aprobando requisición...")
-                limpiar_cache()
-                st.success(f"✅ Requisición {req_sel} APROBADA.")
-                time.sleep(1)
-                st.rerun()
-            if b_rec.button("❌ Rechazar", use_container_width=True):
-                enviar_post_inv({"action": "actualizar_requisicion", "actor": user["nombre"], "id_requisicion": req_sel, "estado": "RECHAZADA"}, "⏳ Rechazando requisición...")
-                limpiar_cache()
-                st.warning(f"Requisición {req_sel} marcada como RECHAZADA.")
-                time.sleep(1)
-                st.rerun()
+        df_bom_ed = st.data_editor(
+            df_bom_in,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["SKU", "DESCRIPCION", "TALLA", "STOCK", "ROP", "TIPO_TELA", "TIPO_MAQUILA"],
+            column_config={
+                "SKU": st.column_config.TextColumn("SKU", width="small"),
+                "DESCRIPCION": st.column_config.TextColumn("Prenda", width="medium"),
+                "TALLA": st.column_config.TextColumn("Talla", width="small"),
+                "STOCK": st.column_config.NumberColumn("Stock", width="small"),
+                "ROP": st.column_config.NumberColumn("ROP", width="small"),
+                "CANT_TELA_UND": st.column_config.NumberColumn("Tela x Und (m)", min_value=0.10, max_value=5.00, step=0.01, format="%.2f"),
+                "PEDIDO_TOTAL": st.column_config.NumberColumn("Pedido Total (Und)", min_value=0, max_value=5000, step=1),
+                "TIPO_TELA": st.column_config.TextColumn("Tela", width="small"),
+                "TIPO_MAQUILA": None
+            },
+            key=f"ed_bom_telas_{b_nonce}"
+        )
+
+        # Calcular totales exactos de las filas con PEDIDO_TOTAL > 0
+        df_sel = df_bom_ed[df_bom_ed["PEDIDO_TOTAL"] > 0].copy()
+        if df_sel.empty:
+            st.info("Haz clic en **⚡ Cargar Cantidades Sugeridas desde ROP** o digita cantidades en **Pedido Total (Und)** para calcular metros de tela y costos.")
+        else:
+            df_sel["TELA_TOTAL"] = (df_sel["PEDIDO_TOTAL"] * df_sel["CANT_TELA_UND"]).round(2)
+            df_sel["COSTO_TELA_SIN_IVA"] = df_sel.apply(
+                lambda r: round(r["TELA_TOTAL"] * (precio_ox if r["TIPO_TELA"] == "OXFORD" else precio_mm)), axis=1
+            )
+            df_sel["COSTO_MAQ_SIN_IVA"] = df_sel.apply(
+                lambda r: round(r["PEDIDO_TOTAL"] * (maq_cam if r["TIPO_MAQUILA"] == "CAMISA" else maq_pan)), axis=1
+            )
+            df_sel["COSTO_TOTAL_SIN_IVA"] = df_sel["COSTO_TELA_SIN_IVA"] + df_sel["COSTO_MAQ_SIN_IVA"]
+
+            und_cam = int(df_sel[df_sel["TIPO_MAQUILA"] == "CAMISA"]["PEDIDO_TOTAL"].sum())
+            und_pan = int(df_sel[df_sel["TIPO_MAQUILA"] == "PANTALON"]["PEDIDO_TOTAL"].sum())
+
+            # Agregar fila automática de Protector de Camisa (0.06 m Oxford por cada camisa/blusa)
+            if inc_protector and und_cam > 0:
+                mts_prot = round(und_cam * PROTECTOR_CAMISA_METROS, 2)
+                c_prot = round(mts_prot * precio_ox)
+                fila_prot = pd.DataFrame([{
+                    "SKU": "INS-PROT-U", "DESCRIPCION": "PROTECTOR DE CAMISA", "TALLA": "U",
+                    "STOCK": 0, "ROP": 0, "CANT_TELA_UND": PROTECTOR_CAMISA_METROS,
+                    "PEDIDO_TOTAL": und_cam, "TIPO_TELA": "OXFORD", "TIPO_MAQUILA": "INSUMO",
+                    "TELA_TOTAL": mts_prot, "COSTO_TELA_SIN_IVA": c_prot,
+                    "COSTO_MAQ_SIN_IVA": 0, "COSTO_TOTAL_SIN_IVA": c_prot
+                }])
+                df_sel_full = pd.concat([df_sel, fila_prot], ignore_index=True)
+            else:
+                df_sel_full = df_sel.copy()
+
+            ox_bruto = round(float(df_sel_full[df_sel_full["TIPO_TELA"] == "OXFORD"]["TELA_TOTAL"].sum()), 2)
+            mm_bruto = round(float(df_sel_full[df_sel_full["TIPO_TELA"] == "MINIMATT"]["TELA_TOTAL"].sum()), 2)
+            ox_neto = round(max(0.0, ox_bruto - saldo_ox), 2)
+            mm_neto = round(max(0.0, mm_bruto - saldo_mm), 2)
+
+            rollos_ox = math.ceil(ox_neto / mts_rollo_ox) if ox_neto > 0 else 0
+            rollos_mm = math.ceil(mm_neto / mts_rollo_mm) if mm_neto > 0 else 0
+
+            ox_sub = round(ox_neto * precio_ox)
+            mm_sub = round(mm_neto * precio_mm)
+            bellatela_sub = ox_sub + mm_sub
+            maq_cam_sub = round(und_cam * maq_cam)
+            maq_pan_sub = round(und_pan * maq_pan)
+            distridose_sub = maq_cam_sub + maq_pan_sub
+            lote_sub = bellatela_sub + distridose_sub
+            lote_con_iva = round(lote_sub * mult_iva)
+
+            # Tarjetas Ejecutivas del Pedido de Producción
+            m1, m2, m3 = st.columns(3)
+            with m1:
+                st.markdown(f"""
+                <div class="kpi-card blue">
+                    <div class="kpi-title">🧵 Bellatela S.A.S. (Telas)</div>
+                    <div class="kpi-value">{fmt_cop(bellatela_sub * mult_iva)} <span style="font-size:0.78rem;color:#64748B;">c/IVA</span></div>
+                    <div class="kpi-sub">Oxford: <b>{ox_neto:.2f} m</b> ({rollos_ox} rollos) · Minimatt: <b>{mm_neto:.2f} m</b> ({rollos_mm} rollos) · Sin IVA: {fmt_cop(bellatela_sub)}</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with m2:
+                st.markdown(f"""
+                <div class="kpi-card dark">
+                    <div class="kpi-title">✂️ Distridose S.A.S. (Maquila)</div>
+                    <div class="kpi-value">{fmt_cop(distridose_sub * mult_iva)} <span style="font-size:0.78rem;color:#64748B;">c/IVA</span></div>
+                    <div class="kpi-sub">Camisas/Blusas: <b>{und_cam:,}</b> · Pantalones: <b>{und_pan:,}</b> · Sin IVA: {fmt_cop(distridose_sub)}</div>
+                </div>
+                """, unsafe_allow_html=True)
+            with m3:
+                st.markdown(f"""
+                <div class="kpi-card">
+                    <div class="kpi-title">💰 Total Consolidado Lote</div>
+                    <div class="kpi-value">{fmt_cop(lote_con_iva)} <span style="font-size:0.78rem;color:#64748B;">c/IVA</span></div>
+                    <div class="kpi-sub"><b>{und_cam + und_pan:,} prendas</b> · Sin IVA: {fmt_cop(lote_sub)} · IVA {int(iva_def)}%: {fmt_cop(lote_con_iva - lote_sub)}</div>
+                </div>
+                """, unsafe_allow_html=True)
+
+            resumen_bom = {
+                "iva_pct": iva_def, "precio_ox": precio_ox, "precio_mm": precio_mm,
+                "maquila_cam": maq_cam, "maquila_pan": maq_pan,
+                "ox_bruto": ox_bruto, "mm_bruto": mm_bruto,
+                "saldo_ox": saldo_ox, "saldo_mm": saldo_mm,
+                "ox_neto": ox_neto, "mm_neto": mm_neto,
+                "rollos_ox": rollos_ox, "rollos_mm": rollos_mm,
+                "ox_sub": ox_sub, "mm_sub": mm_sub,
+                "und_cam": und_cam, "und_pan": und_pan,
+                "maq_cam_sub": maq_cam_sub, "maq_pan_sub": maq_pan_sub
+            }
+
+            st.write("")
+            eb1, eb2, eb3 = st.columns([1.3, 1.3, 1.4])
+            with eb1:
+                if OPENPYXL_OK:
+                    xls_bom = generar_solicitud_telas_maquila_excel(df_sel_full, resumen_bom, user["nombre"])
+                    st.download_button(
+                        "📗 Descargar Solicitud Tela + Maquila (.XLSX)",
+                        data=xls_bom,
+                        file_name=f"SOLICITUD_TELAS_MAQUILA_SERGEM_{date.today().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary",
+                        use_container_width=True,
+                        key="dl_bom_xlsx"
+                    )
+            with eb2:
+                if REPORTLAB_OK:
+                    pdf_bom = generar_solicitud_telas_maquila_pdf(df_sel_full, resumen_bom, user["nombre"])
+                    st.download_button(
+                        "📕 Descargar Orden Tela + Maquila (.PDF)",
+                        data=pdf_bom,
+                        file_name=f"ORDEN_TELAS_MAQUILA_SERGEM_{date.today().strftime('%Y%m%d')}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                        key="dl_bom_pdf"
+                    )
+            with eb3:
+                if st.button("📨 Guardar como Requisición Formal", use_container_width=True, key="btn_bom_save_req"):
+                    items_r_bom = []
+                    for _, rr in df_sel.iterrows():
+                        c_unit_est = round(float(rr["COSTO_TOTAL_SIN_IVA"]) / max(1, int(rr["PEDIDO_TOTAL"])))
+                        items_r_bom.append({
+                            "sku": rr["SKU"], "prenda": rr["DESCRIPCION"], "talla": str(rr["TALLA"]),
+                            "stock_actual": int(rr["STOCK"]), "rop": int(rr["ROP"]),
+                            "cantidad": int(rr["PEDIDO_TOTAL"]), "costo_estimado": float(c_unit_est)
+                        })
+                    obs_bom_req = (
+                        f"Producción Tela + Maquila | Bellatela: Oxford {ox_neto:.2f}m ({rollos_ox} rollos), "
+                        f"Minimatt {mm_neto:.2f}m ({rollos_mm} rollos) | Distridose: {und_cam} camisas, {und_pan} pantalones."
+                    )
+                    try:
+                        res = enviar_post_inv({
+                            "action": "crear_requisicion",
+                            "actor": user["nombre"],
+                            "prioridad": "ALTA",
+                            "proveedor_sugerido": "BELLATELA S.A.S. + DISTRIDOSE S.A.S.",
+                            "total_unidades": int(und_cam + und_pan),
+                            "costo_estimado": int(round(lote_sub)),
+                            "observaciones": obs_bom_req,
+                            "items": items_r_bom
+                        }, "⏳ Guardando requisición de producción...")
+                        limpiar_cache()
+                        st.success(f"✅ Requisición **{res['id_requisicion']}** guardada en la bandeja de aprobación.")
+                        time.sleep(1.2)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error guardando requisición: {e}")
 
 # ==============================================================================
 # PESTAÑA 7: KARDEX, CATÁLOGO (COSTOS / ROP) Y CONTEO FÍSICO
