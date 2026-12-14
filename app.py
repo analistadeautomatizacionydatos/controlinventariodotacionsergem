@@ -1811,6 +1811,120 @@ def _construir_explicacion_costos_gerencia(df_sku, iva_pct=19.0):
 
     return pd.DataFrame(filas)
 
+def _construir_costeo_por_tallas(
+    df_sku,
+    iva_pct=19.0,
+    precio_ox=10084.0,
+    precio_mm=4202.0,
+    maq_cam=15000.0,
+    maq_pan=15500.0,
+    inc_protector=True,
+    filtro_alcance="Solo Operativo"
+):
+    """
+    Construye el costeo técnico y contable discriminado por cada SKU / Talla:
+    - Para vestuario operativo (BOM_TELAS_CATALOGO): Tela Base + Protector (0,06 m en camisas) + Maquila.
+    - Para calzado y otros artículos de compra directa costeados: Costo Unitario real en Maestra_SKU.
+    """
+    tasa_iva = float(iva_pct) / 100.0
+    mult_iva = 1.0 + tasa_iva
+    bom_map = {item[0]: item for item in BOM_TELAS_CATALOGO}
+
+    sku_info = {}
+    if not df_sku.empty:
+        for _, r in df_sku.iterrows():
+            sku_info[str(r["SKU"]).strip()] = r
+
+    filas = []
+    procesados = set()
+
+    # 1. Prendas con Ficha Técnica de Consumo de Tela por Talla (BOM)
+    if filtro_alcance != "Solo Administrativo":
+        for sku, desc_bom, talla, mts_base, tipo_tela, tipo_maq in BOM_TELAS_CATALOGO:
+            procesados.add(sku)
+            r_live = sku_info.get(sku)
+            prot_m = PROTECTOR_CAMISA_METROS if (inc_protector and tipo_maq == "CAMISA") else 0.0
+            mts_tot = round(float(mts_base) + float(prot_m), 2)
+            tarifa_m = float(precio_ox) if tipo_tela == "OXFORD" else float(precio_mm)
+            c_tela = int(round(mts_tot * tarifa_m))
+            c_maq = int(round(float(maq_cam) if tipo_maq == "CAMISA" else float(maq_pan)))
+            c_tec_sin = c_tela + c_maq
+            iva_tec = int(round(c_tec_sin * tasa_iva))
+            c_tec_con = c_tec_sin + iva_tec
+
+            cpp_bod = int(round(float(r_live["COSTO_PROMEDIO"]))) if r_live is not None else c_tec_sin
+            stk_n = int(r_live["STOCK_NUEVO"]) if r_live is not None else 0
+            val_bod = int(round(stk_n * cpp_bod))
+            val_tec = int(round(stk_n * c_tec_sin))
+
+            filas.append({
+                "SKU": sku,
+                "CATEGORIA": "Vestuario Operativo",
+                "PRENDA": desc_bom,
+                "TALLA": str(talla),
+                "TIPO_TELA": tipo_tela,
+                "TELA_BASE_M": float(mts_base),
+                "PROTECTOR_M": float(prot_m),
+                "TELA_TOTAL_M": mts_tot,
+                "COSTO_TELA_SIN_IVA": c_tela,
+                "COSTO_MAQ_COMPRA_SIN_IVA": c_maq,
+                "COSTO_TECNICO_SIN_IVA": c_tec_sin,
+                "IVA_TECNICO": iva_tec,
+                "COSTO_TECNICO_CON_IVA": c_tec_con,
+                "CPP_BODEGA_SIN_IVA": cpp_bod,
+                "STOCK_NUEVO": stk_n,
+                "VALOR_BODEGA_SIN_IVA": val_bod,
+                "VALOR_TECNICO_STOCK": val_tec,
+                "PROVEEDOR": "BELLATELA S.A.S. + DISTRIDOSE S.A.S."
+            })
+
+    # 2. Resto de SKUs costeados en Maestra_SKU (Botas Caña Baja, Botas Alta 8" y futuros artículos)
+    if not df_sku.empty:
+        for _, r in df_sku.iterrows():
+            sku = str(r["SKU"]).strip()
+            if sku in procesados:
+                continue
+            cpp_v = float(r.get("COSTO_PROMEDIO", 0) or 0)
+            if cpp_v <= 0:
+                continue
+            cat_str = str(r.get("CATEGORIA", "")).strip()
+            es_adm = "administrativ" in cat_str.lower()
+            if filtro_alcance == "Solo Operativo" and es_adm:
+                continue
+            if filtro_alcance == "Solo Administrativo" and not es_adm:
+                continue
+
+            c_sin = int(round(cpp_v))
+            iva_v = int(round(c_sin * tasa_iva))
+            c_con = c_sin + iva_v
+            stk_n = int(r.get("STOCK_NUEVO", 0) or 0)
+            gen_s = str(r.get("GENERO", "")).strip().upper()
+            pr_s = str(r.get("PRENDA", "")).strip().upper()
+            pr_lbl = pr_s if gen_s == "UNISEX" else f"{pr_s} ({gen_s})"
+
+            filas.append({
+                "SKU": sku,
+                "CATEGORIA": cat_str,
+                "PRENDA": pr_lbl,
+                "TALLA": str(r.get("TALLA", "")),
+                "TIPO_TELA": "N/A",
+                "TELA_BASE_M": 0.0,
+                "PROTECTOR_M": 0.0,
+                "TELA_TOTAL_M": 0.0,
+                "COSTO_TELA_SIN_IVA": 0,
+                "COSTO_MAQ_COMPRA_SIN_IVA": c_sin,
+                "COSTO_TECNICO_SIN_IVA": c_sin,
+                "IVA_TECNICO": iva_v,
+                "COSTO_TECNICO_CON_IVA": c_con,
+                "CPP_BODEGA_SIN_IVA": c_sin,
+                "STOCK_NUEVO": stk_n,
+                "VALOR_BODEGA_SIN_IVA": int(round(stk_n * c_sin)),
+                "VALOR_TECNICO_STOCK": int(round(stk_n * c_sin)),
+                "PROVEEDOR": str(r.get("PROVEEDOR_HABITUAL", ""))
+            })
+
+    return pd.DataFrame(filas)
+
 def _calcular_capital_inmovilizado(df_sku):
     """Identifica SKUs con excedente / baja rotación (tallas hueso) con valor en bodega."""
     if df_sku.empty:
@@ -2126,6 +2240,71 @@ def generar_informe_gerencial_excel(df_sku, df_kar, usuario_nombre, iva_pct=19.0
         ws_cos.column_dimensions[get_column_letter(ci)].width = w
 
     # ==========================================================================
+    # HOJA 3: Costeo_Por_Talla (Desglose exacto por SKU / Talla con fórmulas)
+    # ==========================================================================
+    ws_tal = wb.create_sheet("Costeo_Por_Talla")
+    ws_tal.merge_cells("A1:L1")
+    ws_tal["A1"] = "COSTEO DISCRIMINADO POR TALLA — TELA (BELLATELA) + CONFECCIÓN (DISTRIDOSE) Y CALZADO (DOTAKONDOR)"
+    ws_tal["A1"].font = font_title
+    ws_tal["A1"].fill = fill_dark
+    ws_tal["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_tal.row_dimensions[1].height = 28
+
+    ws_tal.merge_cells("A2:L2")
+    ws_tal["A2"] = f"Incluye consumo técnico exacto por talla (camisas con 0,06 m de protector) | IVA referencia: {int(iva_pct)}%"
+    ws_tal["A2"].font = font_muted
+    ws_tal.row_dimensions[2].height = 18
+
+    hdr_tal = [
+        "SKU", "Categoría", "Prenda", "Talla", "Tela", "Consumo Total (m)",
+        "Costo Tela (Sin IVA)", "Maquila / Compra (Sin IVA)", "Costo Técnico Sin IVA",
+        f"IVA ({int(iva_pct)}%)", "Costo Técnico Con IVA", "Stock Nuevo"
+    ]
+    for ci, h in enumerate(hdr_tal, start=1):
+        c = ws_tal.cell(row=4, column=ci, value=h)
+        c.font = font_th
+        c.fill = fill_dark
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_all
+    ws_tal.row_dimensions[4].height = 26
+    ws_tal.freeze_panes = "A5"
+
+    df_ct = _construir_costeo_por_tallas(df_sku, iva_pct=iva_pct, filtro_alcance="Solo Operativo")
+    r_t = 5
+    for _, rt in df_ct.iterrows():
+        ws_tal.cell(row=r_t, column=1, value=rt["SKU"]).font = font_bold
+        ws_tal.cell(row=r_t, column=2, value=rt["CATEGORIA"]).font = font_norm
+        ws_tal.cell(row=r_t, column=3, value=rt["PRENDA"]).font = font_norm
+        ws_tal.cell(row=r_t, column=4, value=str(rt["TALLA"])).font = font_bold
+        ws_tal.cell(row=r_t, column=5, value=rt["TIPO_TELA"]).font = font_norm
+        ws_tal.cell(row=r_t, column=6, value=float(rt["TELA_TOTAL_M"]) if rt["TELA_TOTAL_M"] > 0 else 0.0).font = font_norm
+        ws_tal.cell(row=r_t, column=7, value=int(rt["COSTO_TELA_SIN_IVA"])).font = font_norm
+        ws_tal.cell(row=r_t, column=8, value=int(rt["COSTO_MAQ_COMPRA_SIN_IVA"])).font = font_norm
+        ws_tal.cell(row=r_t, column=9, value=f"=G{r_t}+H{r_t}").font = font_bold
+        ws_tal.cell(row=r_t, column=10, value=f"=ROUND(I{r_t}*{tasa_iva},0)").font = font_norm
+        ws_tal.cell(row=r_t, column=11, value=f"=I{r_t}+J{r_t}").font = font_bold
+        ws_tal.cell(row=r_t, column=12, value=int(rt["STOCK_NUEVO"])).font = font_norm
+
+        rfill = fill_sub if r_t % 2 == 0 else PatternFill("solid", fgColor="FFFFFF")
+        for ci in range(1, 13):
+            c = ws_tal.cell(row=r_t, column=ci)
+            c.border = border_all
+            c.fill = rfill
+            if ci in (1, 4, 5, 12):
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif ci == 6:
+                c.number_format = "0.00"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+            elif ci in (7, 8, 9, 10, 11):
+                c.number_format = "$#,##0"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+        r_t += 1
+
+    ws_tal.auto_filter.ref = f"A4:L{max(5, r_t - 1)}"
+    for ci, w in enumerate([13, 21, 25, 9, 11, 16, 18, 22, 20, 14, 20, 12], start=1):
+        ws_tal.column_dimensions[get_column_letter(ci)].width = w
+
+    # ==========================================================================
     # HOJA 3: Inventario_SKU
     # ==========================================================================
     ws2 = wb.create_sheet("Inventario_SKU")
@@ -2306,9 +2485,50 @@ def generar_informe_gerencial_pdf(df_sku, usuario_nombre, iva_pct=19.0):
         ]))
         story.append(t_k)
 
+    # Nueva página: Costeo Técnico Discriminado por Talla (Vestuario Operativo)
+    df_ct_pdf = _construir_costeo_por_tallas(df_sku, iva_pct=iva_pct, filtro_alcance="Solo Operativo")
+    df_ct_ropa = df_ct_pdf[df_ct_pdf["TIPO_TELA"] != "N/A"].copy() if not df_ct_pdf.empty else pd.DataFrame()
+    if not df_ct_ropa.empty:
+        story.append(PageBreak())
+        story.append(Paragraph("3. COSTEO TÉCNICO DISCRIMINADO POR TALLA — VESTUARIO OPERATIVO (TELA + CONFECCIÓN)", st_sec))
+        story.append(Paragraph(
+            "Incluye consumo exacto de tela por talla (camisas y blusas incluyen 0,06 m de protector) más tarifa de maquila Distridose. "
+            "El calzado Dotakondor mantiene tarifa uniforme por referencia ($88.823 Caña Baja / $108.112 Alta 8\" sin IVA).",
+            st_note
+        ))
+        story.append(Spacer(1, 4))
+        rows_ct = [[Paragraph(h, st_th) for h in [
+            "SKU", "Prenda", "Talla", "Tela", "Metros", "Costo Tela", "Maquila", "Unit. Sin IVA", f"IVA ({int(iva_pct)}%)", "Unit. Con IVA", "Stock"
+        ]]]
+        for _, rt in df_ct_ropa.iterrows():
+            rows_ct.append([
+                Paragraph(limpiar_texto_pdf(rt["SKU"]), st_bold),
+                Paragraph(limpiar_texto_pdf(rt["PRENDA"]), st_cell),
+                Paragraph(limpiar_texto_pdf(rt["TALLA"]), st_bold),
+                Paragraph(limpiar_texto_pdf(rt["TIPO_TELA"]), st_cell),
+                Paragraph(f"{rt['TELA_TOTAL_M']:.2f}", st_cell),
+                Paragraph(fmt_cop(rt["COSTO_TELA_SIN_IVA"]), st_cell),
+                Paragraph(fmt_cop(rt["COSTO_MAQ_COMPRA_SIN_IVA"]), st_cell),
+                Paragraph(f"<b>{fmt_cop(rt['COSTO_TECNICO_SIN_IVA'])}</b>", st_bold),
+                Paragraph(fmt_cop(rt["IVA_TECNICO"]), st_cell),
+                Paragraph(f"<b>{fmt_cop(rt['COSTO_TECNICO_CON_IVA'])}</b>", st_bold),
+                Paragraph(str(int(rt["STOCK_NUEVO"])), st_cell),
+            ])
+        t_ct = Table(rows_ct, colWidths=[0.82*inch, 1.58*inch, 0.48*inch, 0.72*inch, 0.58*inch, 0.92*inch, 0.88*inch, 1.05*inch, 0.85*inch, 1.12*inch, 0.55*inch], repeatRows=1)
+        t_ct.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), c_slate),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_zebra]),
+            ("GRID", (0, 0), (-1, -1), 0.3, c_border),
+            ("ALIGN", (2, 0), (4, -1), "CENTER"),
+            ("ALIGN", (5, 1), (9, -1), "RIGHT"),
+            ("ALIGN", (10, 0), (10, -1), "CENTER"),
+            ("PADDING", (0, 0), (-1, -1), 2.8),
+        ]))
+        story.append(t_ct)
+
     # Nueva página para Alertas ROP + Capital Inmovilizado
     story.append(PageBreak())
-    story.append(Paragraph("3. PLAN DE REPOSICIÓN INMEDIATA — SKUs BAJO PUNTO DE REORDEN (ROP)", st_sec))
+    story.append(Paragraph("4. PLAN DE REPOSICIÓN INMEDIATA — SKUs BAJO PUNTO DE REORDEN (ROP)", st_sec))
     df_al = df_sku[df_sku["ORDEN_SEM"] <= 2].sort_values(by=["ORDEN_SEM", "SUGERIDO_PEDIR"], ascending=[True, False])
     rows_al = [[Paragraph(h, st_th) for h in ["Estado", "SKU", "Prenda", "Género", "Talla", "Stock", "Lead Time", "Dem./Mes", "ROP", "Sug. Pedir", "Inversión Est. (Sin IVA)"]]]
     tot_ped_u = 0
@@ -2350,7 +2570,7 @@ def generar_informe_gerencial_pdf(df_sku, usuario_nombre, iva_pct=19.0):
 
     if not df_huesos.empty:
         story.append(Spacer(1, 10))
-        story.append(Paragraph("4. ALERTA DE CAPITAL INMOVILIZADO — TALLAS CON EXCEDENTE / BAJA ROTACIÓN", st_sec))
+        story.append(Paragraph("5. ALERTA DE CAPITAL INMOVILIZADO — TALLAS CON EXCEDENTE / BAJA ROTACIÓN", st_sec))
         rows_h = [[Paragraph(h, st_th) for h in ["SKU", "Prenda", "Género", "Talla", "Unidades en Bodega", "Demanda/Mes", "Costo Unit.", "Valor Inmovilizado (Sin IVA)"]]]
         for _, rh in df_huesos.iterrows():
             rows_h.append([
@@ -2664,6 +2884,540 @@ def generar_solicitud_telas_maquila_pdf(df_bom_sel, resumen_bom, usuario_nombre)
     firmas.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
     story.append(firmas)
 
+    doc.build(story)
+    return buf.getvalue()
+
+def generar_solicitud_bellatela_excel(resumen_bom, usuario_nombre):
+    """
+    Genera la Solicitud de Compra de Telas exclusiva para BELLATELA S.A.S. (.xlsx)
+    sin incluir información de maquila ni de Distridose.
+    """
+    wb = openpyxl.Workbook()
+    fill_dark = PatternFill("solid", fgColor="1E293B")
+    fill_red = PatternFill("solid", fgColor="D90429")
+    fill_sub = PatternFill("solid", fgColor="F1F5F9")
+    fill_ox = PatternFill("solid", fgColor="EFF6FF")
+    font_title = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+    font_th = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_norm = Font(name="Calibri", size=10, color="1E293B")
+    font_muted = Font(name="Calibri", size=9, italic=True, color="475569")
+    thin = Side(border_style="thin", color="CBD5E1")
+    border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    iva_rate = float(resumen_bom.get("iva_pct", 19.0)) / 100.0
+    p_ox = float(resumen_bom.get("precio_ox", 10084.0))
+    p_mm = float(resumen_bom.get("precio_mm", 4202.0))
+
+    ws = wb.active
+    ws.title = "Solicitud_Telas_Bellatela"
+    ws.merge_cells("A1:I1")
+    ws["A1"] = "SERGEM MENSAJERÍA S.A.S. — SOLICITUD DE COMPRA DE TELAS (PROVEEDOR: BELLATELA S.A.S.)"
+    ws["A1"].font = font_title
+    ws["A1"].fill = fill_dark
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    meta = [
+        ("Proveedor:", "BELLATELA S.A.S.  |  NIT: 800138082-1", "Fecha Solicitud:", date.today().strftime("%d/%m/%Y")),
+        ("Contacto / Correo:", "Flor María Villabón  |  bellatela.sa@bellatela.com", "Solicitado por:", usuario_nombre),
+        ("Cliente / NIT:", "SERGEM MENSAJERÍA S.A.S.  |  NIT: 900561833-1", "Ciudad:", "Cali, Valle del Cauca"),
+    ]
+    for idx_m, (l1, v1, l2, v2) in enumerate(meta, start=3):
+        ws.cell(row=idx_m, column=1, value=l1).font = font_bold
+        ws.merge_cells(start_row=idx_m, start_column=2, end_row=idx_m, end_column=5)
+        ws.cell(row=idx_m, column=2, value=v1).font = font_norm
+        ws.cell(row=idx_m, column=6, value=l2).font = font_bold
+        ws.merge_cells(start_row=idx_m, start_column=7, end_row=idx_m, end_column=9)
+        ws.cell(row=idx_m, column=7, value=v2).font = font_norm
+        for ci in range(1, 10):
+            ws.cell(row=idx_m, column=ci).fill = fill_sub
+            ws.cell(row=idx_m, column=ci).border = border_all
+        ws.row_dimensions[idx_m].height = 20
+
+    headers = [
+        "REF. ITEM", "DESCRIPCIÓN TELA", "U.M.", "METROS A SOLICITAR",
+        "ROLLOS SUGERIDOS", "PRECIO REF. $/m (Sin IVA)", "SUBTOTAL (Sin IVA)",
+        f"IVA ({int(iva_rate*100)}%)", "TOTAL (Con IVA)"
+    ]
+    for ci, h in enumerate(headers, start=1):
+        c = ws.cell(row=7, column=ci, value=h)
+        c.font = font_th
+        c.fill = fill_red
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_all
+    ws.row_dimensions[7].height = 26
+
+    items_tel = []
+    if resumen_bom.get("ox_neto", 0) > 0:
+        items_tel.append(("094309", "OXFORD CAMISERO CELESTE", "MTS", float(resumen_bom["ox_neto"]), int(resumen_bom["rollos_ox"]), p_ox))
+    if resumen_bom.get("mm_neto", 0) > 0:
+        items_tel.append(("087866", "MINIMATT PLUSS TURQUI OSCURO", "MTS", float(resumen_bom["mm_neto"]), int(resumen_bom["rollos_mm"]), p_mm))
+
+    r_cur = 8
+    r_ini = r_cur
+    for cod, desc, um, mts, rolls, pm in items_tel:
+        ws.cell(row=r_cur, column=1, value=cod).font = font_bold
+        ws.cell(row=r_cur, column=2, value=desc).font = font_bold
+        ws.cell(row=r_cur, column=3, value=um).font = font_norm
+        ws.cell(row=r_cur, column=4, value=round(mts, 2)).font = font_bold
+        ws.cell(row=r_cur, column=5, value=rolls).font = font_bold
+        ws.cell(row=r_cur, column=6, value=round(pm)).font = font_norm
+        ws.cell(row=r_cur, column=7, value=f"=ROUND(D{r_cur}*F{r_cur},0)").font = font_norm
+        ws.cell(row=r_cur, column=8, value=f"=ROUND(G{r_cur}*{iva_rate},0)").font = font_norm
+        ws.cell(row=r_cur, column=9, value=f"=G{r_cur}+H{r_cur}").font = font_bold
+        for ci in range(1, 10):
+            c = ws.cell(row=r_cur, column=ci)
+            c.border = border_all
+            c.fill = fill_ox if r_cur % 2 == 0 else PatternFill("solid", fgColor="FFFFFF")
+            if ci in (1, 3, 5):
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif ci == 4:
+                c.number_format = "0.00"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+            elif ci in (6, 7, 8, 9):
+                c.number_format = "$#,##0"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+        ws.row_dimensions[r_cur].height = 24
+        r_cur += 1
+
+    if r_cur > r_ini:
+        ws.cell(row=r_cur, column=1, value="TOTAL SOLICITUD TELAS").font = font_bold
+        ws.merge_cells(start_row=r_cur, start_column=1, end_row=r_cur, end_column=3)
+        ws.cell(row=r_cur, column=4, value=f"=SUM(D{r_ini}:D{r_cur-1})").font = font_bold
+        ws.cell(row=r_cur, column=5, value=f"=SUM(E{r_ini}:E{r_cur-1})").font = font_bold
+        ws.cell(row=r_cur, column=7, value=f"=SUM(G{r_ini}:G{r_cur-1})").font = font_bold
+        ws.cell(row=r_cur, column=8, value=f"=SUM(H{r_ini}:H{r_cur-1})").font = font_bold
+        ws.cell(row=r_cur, column=9, value=f"=SUM(I{r_ini}:I{r_cur-1})").font = font_bold
+        for ci in range(1, 10):
+            c = ws.cell(row=r_cur, column=ci)
+            c.fill = fill_sub
+            c.border = border_all
+            if ci == 4:
+                c.number_format = "0.00"
+                c.alignment = Alignment(horizontal="right")
+            elif ci == 5:
+                c.alignment = Alignment(horizontal="center")
+            elif ci in (7, 8, 9):
+                c.number_format = "$#,##0"
+                c.alignment = Alignment(horizontal="right")
+        ws.row_dimensions[r_cur].height = 24
+
+    r_cur += 2
+    ws.merge_cells(start_row=r_cur, start_column=1, end_row=r_cur, end_column=9)
+    ws.cell(row=r_cur, column=1, value="Nota: Los rollos sugeridos son aproximados según metraje estándar por rollo. Favor confirmar metraje exacto de despacho y factura electrónica a asisgerencia@sergemsas.com.").font = font_muted
+
+    for ci, w in enumerate([14, 34, 8, 20, 17, 22, 19, 16, 20], start=1):
+        ws.column_dimensions[get_column_letter(ci)].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+def generar_solicitud_bellatela_pdf(resumen_bom, usuario_nombre):
+    """Genera la Solicitud de Compra de Telas en PDF exclusiva para BELLATELA S.A.S."""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=0.5*inch, rightMargin=0.5*inch, topMargin=0.45*inch, bottomMargin=0.5*inch)
+    styles = getSampleStyleSheet()
+    c_slate = colors.HexColor("#1E293B")
+    c_red = colors.HexColor("#D90429")
+    c_border = colors.HexColor("#CBD5E1")
+    c_zebra = colors.HexColor("#F8FAFC")
+    st_cell = ParagraphStyle("BLC", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, leading=11)
+    st_bold = ParagraphStyle("BLB", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, leading=11)
+    st_th = ParagraphStyle("BLTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.2, textColor=colors.white)
+
+    iva_pct = int(resumen_bom.get("iva_pct", 19))
+    mult_iva = 1.0 + (iva_pct / 100.0)
+    p_ox = float(resumen_bom.get("precio_ox", 10084.0))
+    p_mm = float(resumen_bom.get("precio_mm", 4202.0))
+
+    story = [
+        _pdf_header_sergem(
+            "SOLICITUD DE COMPRA DE TELAS — BELLATELA S.A.S.",
+            f"SERGEM MENSAJERÍA S.A.S. (NIT 900561833-1) | Fecha: {date.today().strftime('%d/%m/%Y')} | Solicitado por: {usuario_nombre}",
+            7.5
+        ),
+        Spacer(1, 12)
+    ]
+
+    meta_tbl = Table([
+        [Paragraph("<b>Proveedor:</b> BELLATELA S.A.S. (NIT 800138082-1)", st_cell),
+         Paragraph("<b>Contacto:</b> Flor María Villabón · Tel: 602-4866876", st_cell)],
+        [Paragraph("<b>Correo Proveedor:</b> bellatela.sa@bellatela.com", st_cell),
+         Paragraph("<b>Facturar a:</b> SERGEM MENSAJERÍA S.A.S. · asisgerencia@sergemsas.com", st_cell)]
+    ], colWidths=[3.75*inch, 3.75*inch])
+    meta_tbl.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.5, c_border),
+        ("INNERGRID", (0, 0), (-1, -1), 0.35, c_border),
+        ("BACKGROUND", (0, 0), (-1, -1), c_zebra),
+        ("PADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(meta_tbl)
+    story.append(Spacer(1, 14))
+
+    rows = [[Paragraph(h, st_th) for h in ["Ref.", "Descripción Tela", "Metros", "Rollos Est.", "Ref. $/m Sin IVA", "Subtotal Sin IVA", f"Total Con IVA ({iva_pct}%)"]]]
+    tot_m = 0.0
+    tot_r = 0
+    tot_sub = 0.0
+    if resumen_bom.get("ox_neto", 0) > 0:
+        m = float(resumen_bom["ox_neto"])
+        r = int(resumen_bom["rollos_ox"])
+        sub = float(resumen_bom["ox_sub"])
+        tot_m += m; tot_r += r; tot_sub += sub
+        rows.append([
+            Paragraph("<b>094309</b>", st_bold), Paragraph("<b>OXFORD CAMISERO CELESTE</b>", st_bold),
+            Paragraph(f"<b>{m:.2f} m</b>", st_bold), Paragraph(str(r), st_cell),
+            Paragraph(fmt_cop(p_ox), st_cell), Paragraph(fmt_cop(sub), st_cell),
+            Paragraph(f"<b>{fmt_cop(sub * mult_iva)}</b>", st_bold)
+        ])
+    if resumen_bom.get("mm_neto", 0) > 0:
+        m = float(resumen_bom["mm_neto"])
+        r = int(resumen_bom["rollos_mm"])
+        sub = float(resumen_bom["mm_sub"])
+        tot_m += m; tot_r += r; tot_sub += sub
+        rows.append([
+            Paragraph("<b>087866</b>", st_bold), Paragraph("<b>MINIMATT PLUSS TURQUI OSCURO</b>", st_bold),
+            Paragraph(f"<b>{m:.2f} m</b>", st_bold), Paragraph(str(r), st_cell),
+            Paragraph(fmt_cop(p_mm), st_cell), Paragraph(fmt_cop(sub), st_cell),
+            Paragraph(f"<b>{fmt_cop(sub * mult_iva)}</b>", st_bold)
+        ])
+    rows.append([
+        Paragraph("<b>TOTAL SOLICITUD</b>", st_bold), "",
+        Paragraph(f"<b>{tot_m:.2f} m</b>", st_bold), Paragraph(f"<b>{tot_r}</b>", st_bold), "",
+        Paragraph(f"<b>{fmt_cop(tot_sub)}</b>", st_bold),
+        Paragraph(f"<b>{fmt_cop(tot_sub * mult_iva)}</b>", st_bold)
+    ])
+
+    t = Table(rows, colWidths=[0.65*inch, 2.05*inch, 0.85*inch, 0.65*inch, 1.00*inch, 1.10*inch, 1.20*inch])
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), c_red),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, c_zebra]),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
+        ("GRID", (0, 0), (-1, -1), 0.4, c_border),
+        ("ALIGN", (0, 0), (0, -1), "CENTER"),
+        ("ALIGN", (2, 0), (3, -1), "CENTER"),
+        ("ALIGN", (4, 1), (6, -1), "RIGHT"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(t)
+    story.append(Spacer(1, 14))
+    story.append(Paragraph(
+        "<b>Observaciones de entrega:</b> Favor confirmar metraje exacto por rollo disponible y coordinar entrega con SERGEM Mensajería S.A.S. (Cali). "
+        "Valores unitarios de referencia basados en última factura F115973.",
+        st_cell
+    ))
+    story.append(Spacer(1, 42))
+
+    firmas = Table([[
+        Paragraph("______________________________<br/><b>Solicitado por</b>", st_cell),
+        Paragraph("______________________________<br/><b>Aprobado por Gerencia</b>", st_cell)
+    ]], colWidths=[3.75*inch, 3.75*inch])
+    firmas.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
+    story.append(firmas)
+    doc.build(story)
+    return buf.getvalue()
+
+def generar_orden_distridose_excel(df_bom_sel, resumen_bom, usuario_nombre):
+    """
+    Genera la Orden de Corte y Confección (Maquila) exclusiva para DISTRIDOSE S.A.S. (.xlsx):
+    Incluye tallas, unidades, consumo de tela suministrada por SERGEM y tarifas de maquila.
+    NO revela precios de compra de tela de Bellatela.
+    """
+    wb = openpyxl.Workbook()
+    fill_dark = PatternFill("solid", fgColor="1E293B")
+    fill_red = PatternFill("solid", fgColor="D90429")
+    fill_ox = PatternFill("solid", fgColor="FEF3C7")
+    fill_dama = PatternFill("solid", fgColor="E0F2FE")
+    fill_mm = PatternFill("solid", fgColor="F1F5F9")
+    fill_sub = PatternFill("solid", fgColor="E2E8F0")
+
+    font_title = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+    font_th = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_norm = Font(name="Calibri", size=10, color="1E293B")
+    font_muted = Font(name="Calibri", size=9, italic=True, color="475569")
+    thin = Side(border_style="thin", color="CBD5E1")
+    border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    iva_rate = float(resumen_bom.get("iva_pct", 19.0)) / 100.0
+    c_maq_cam = float(resumen_bom.get("maquila_cam", 15000.0))
+    c_maq_pan = float(resumen_bom.get("maquila_pan", 15500.0))
+
+    ws = wb.active
+    ws.title = "Orden_Confeccion_Distridose"
+    ws.merge_cells("A1:I1")
+    ws["A1"] = "SERGEM MENSAJERÍA S.A.S. — ORDEN DE CORTE Y CONFECCIÓN / MAQUILA (PROVEEDOR: DISTRIDOSE S.A.S.)"
+    ws["A1"].font = font_title
+    ws["A1"].fill = fill_dark
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    meta = [
+        ("Taller / Proveedor:", "DISTRIDOSE S.A.S.  |  NIT: 900.606.587-8", "Fecha Orden:", date.today().strftime("%d/%m/%Y")),
+        ("Contacto / Correo:", "Jesús Arbey Celis  |  contabilidad@distridose.com", "Solicitado por:", usuario_nombre),
+        ("Modalidad:", "Corte y Confección (Tela suministrada por SERGEM S.A.S.)", "Plazo Entrega:", "30 días calendario"),
+    ]
+    for idx_m, (l1, v1, l2, v2) in enumerate(meta, start=3):
+        ws.cell(row=idx_m, column=1, value=l1).font = font_bold
+        ws.merge_cells(start_row=idx_m, start_column=2, end_row=idx_m, end_column=5)
+        ws.cell(row=idx_m, column=2, value=v1).font = font_norm
+        ws.cell(row=idx_m, column=6, value=l2).font = font_bold
+        ws.merge_cells(start_row=idx_m, start_column=7, end_row=idx_m, end_column=9)
+        ws.cell(row=idx_m, column=7, value=v2).font = font_norm
+        for ci in range(1, 10):
+            ws.cell(row=idx_m, column=ci).fill = fill_mm
+            ws.cell(row=idx_m, column=ci).border = border_all
+        ws.row_dimensions[idx_m].height = 20
+
+    headers = [
+        "DESCRIPCIÓN PRENDA", "TALLA", "TELA ASIGNADA", "CONSUMO X UND (m)",
+        "CANTIDAD (UND)", "TELA TOTAL (m)", "TARIFA MAQUILA (Sin IVA)",
+        "SUBTOTAL MAQUILA (Sin IVA)", f"TOTAL CON IVA ({int(iva_rate*100)}%)"
+    ]
+    for ci, h in enumerate(headers, start=1):
+        c = ws.cell(row=7, column=ci, value=h)
+        c.font = font_th
+        c.fill = fill_dark
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_all
+    ws.row_dimensions[7].height = 26
+    ws.freeze_panes = "A8"
+
+    r_cur = 8
+    r_ini = r_cur
+    for _, row in df_bom_sel.iterrows():
+        desc = str(row["DESCRIPCION"])
+        talla = str(row["TALLA"])
+        tela_t = str(row["TIPO_TELA"])
+        mts_u = float(row["CANT_TELA_UND"])
+        qty = int(row["PEDIDO_TOTAL"])
+        es_prot = (desc == "PROTECTOR DE CAMISA")
+        tarifa_m = 0.0 if es_prot else (c_maq_cam if str(row["TIPO_MAQUILA"]) == "CAMISA" else c_maq_pan)
+
+        ws.cell(row=r_cur, column=1, value=desc).font = font_bold if es_prot else font_norm
+        ws.cell(row=r_cur, column=2, value=talla).font = font_bold
+        ws.cell(row=r_cur, column=3, value=tela_t).font = font_norm
+        ws.cell(row=r_cur, column=4, value=mts_u).font = font_norm
+        ws.cell(row=r_cur, column=5, value=qty).font = font_bold
+        ws.cell(row=r_cur, column=6, value=f"=ROUND(D{r_cur}*E{r_cur},2)").font = font_bold
+        ws.cell(row=r_cur, column=7, value=tarifa_m).font = font_norm
+        ws.cell(row=r_cur, column=8, value=f"=ROUND(E{r_cur}*G{r_cur},0)").font = font_norm
+        ws.cell(row=r_cur, column=9, value=f"=ROUND(H{r_cur}*{1.0 + iva_rate},0)").font = font_bold
+
+        rfill = fill_sub if es_prot else (fill_dama if "DAMA" in desc else (fill_ox if tela_t == "OXFORD" else fill_mm))
+        for ci in range(1, 10):
+            c = ws.cell(row=r_cur, column=ci)
+            c.border = border_all
+            c.fill = rfill
+            if ci in (2, 3, 5):
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif ci in (4, 6):
+                c.number_format = "0.00"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+            elif ci in (7, 8, 9):
+                c.number_format = "$#,##0"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+        ws.row_dimensions[r_cur].height = 20
+        r_cur += 1
+
+    r_fin = r_cur - 1
+    if r_fin >= r_ini:
+        ws.cell(row=r_cur, column=1, value="TOTAL ORDEN DE CONFECCIÓN").font = font_bold
+        ws.cell(row=r_cur, column=5, value=f'=SUMIF(A{r_ini}:A{r_fin},"<>PROTECTOR DE CAMISA",E{r_ini}:E{r_fin})').font = font_bold
+        ws.cell(row=r_cur, column=6, value=f"=SUM(F{r_ini}:F{r_fin})").font = font_bold
+        ws.cell(row=r_cur, column=8, value=f"=SUM(H{r_ini}:H{r_fin})").font = font_bold
+        ws.cell(row=r_cur, column=9, value=f"=SUM(I{r_ini}:I{r_fin})").font = font_bold
+        for ci in range(1, 10):
+            c = ws.cell(row=r_cur, column=ci)
+            c.fill = fill_sub
+            c.border = border_all
+            if ci == 5:
+                c.number_format = "#,##0"
+                c.alignment = Alignment(horizontal="center")
+            elif ci == 6:
+                c.number_format = "0.00"
+                c.alignment = Alignment(horizontal="right")
+            elif ci in (8, 9):
+                c.number_format = "$#,##0"
+                c.alignment = Alignment(horizontal="right")
+
+    # Bloque de Control Físico de Tela Suministrada por SERGEM (sin precios de tela)
+    r_cur += 2
+    ws.merge_cells(start_row=r_cur, start_column=1, end_row=r_cur, end_column=6)
+    ws.cell(row=r_cur, column=1, value="CONTROL DE TELA SUMINISTRADA POR SERGEM PARA ESTE CORTE (METROS)").font = font_th
+    ws.cell(row=r_cur, column=1).fill = fill_red
+    ws.cell(row=r_cur, column=1).alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[r_cur].height = 24
+    r_cur += 1
+
+    for ci, h in enumerate(["Tipo de Tela", "Consumo Requerido (m)", "Saldo Previo en Taller (m)", "Tela Nueva Enviada (m)", "Rollos Aprox.", "Observación"], start=1):
+        c = ws.cell(row=r_cur, column=ci, value=h)
+        c.font = font_th
+        c.fill = fill_dark
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = border_all
+    r_cur += 1
+
+    telas_fisicas = []
+    if resumen_bom.get("ox_bruto", 0) > 0:
+        telas_fisicas.append(("OXFORD CAMISERO CELESTE", resumen_bom["ox_bruto"], resumen_bom["saldo_ox"], resumen_bom["ox_neto"], resumen_bom["rollos_ox"], "Incluye protector de camisa"))
+    if resumen_bom.get("mm_bruto", 0) > 0:
+        telas_fisicas.append(("MINIMATT PLUSS TURQUI OSCURO", resumen_bom["mm_bruto"], resumen_bom["saldo_mm"], resumen_bom["mm_neto"], resumen_bom["rollos_mm"], "Pantalón operativo"))
+
+    for tn, br, sal, net, rol, obs_t in telas_fisicas:
+        ws.cell(row=r_cur, column=1, value=tn).font = font_bold
+        ws.cell(row=r_cur, column=2, value=round(br, 2)).font = font_norm
+        ws.cell(row=r_cur, column=3, value=round(sal, 2)).font = font_norm
+        ws.cell(row=r_cur, column=4, value=round(net, 2)).font = font_bold
+        ws.cell(row=r_cur, column=5, value=rol).font = font_bold
+        ws.cell(row=r_cur, column=6, value=obs_t).font = font_norm
+        for ci in range(1, 7):
+            c = ws.cell(row=r_cur, column=ci)
+            c.border = border_all
+            if ci in (2, 3, 4):
+                c.number_format = "0.00"
+                c.alignment = Alignment(horizontal="right")
+            elif ci == 5:
+                c.alignment = Alignment(horizontal="center")
+        r_cur += 1
+
+    for ci, w in enumerate([26, 12, 16, 18, 16, 18, 22, 24, 22], start=1):
+        ws.column_dimensions[get_column_letter(ci)].width = w
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+def generar_orden_distridose_pdf(df_bom_sel, resumen_bom, usuario_nombre):
+    """Genera la Orden de Corte y Confección (Maquila) en PDF exclusiva para DISTRIDOSE S.A.S."""
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=0.48*inch, rightMargin=0.48*inch, topMargin=0.42*inch, bottomMargin=0.48*inch)
+    styles = getSampleStyleSheet()
+    c_slate = colors.HexColor("#1E293B")
+    c_red = colors.HexColor("#D90429")
+    c_border = colors.HexColor("#CBD5E1")
+    c_zebra = colors.HexColor("#F8FAFC")
+    st_cell = ParagraphStyle("DSC", parent=styles["Normal"], fontName="Helvetica", fontSize=7.8, leading=10)
+    st_bold = ParagraphStyle("DSB", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.8, leading=10)
+    st_th = ParagraphStyle("DSTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.8, textColor=colors.white)
+    st_sec = ParagraphStyle("DSSec", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.2, textColor=c_slate, spaceBefore=8, spaceAfter=4)
+
+    iva_pct = int(resumen_bom.get("iva_pct", 19))
+    mult_iva = 1.0 + (iva_pct / 100.0)
+    c_maq_cam = float(resumen_bom.get("maquila_cam", 15000.0))
+    c_maq_pan = float(resumen_bom.get("maquila_pan", 15500.0))
+
+    story = [
+        _pdf_header_sergem(
+            "ORDEN DE CORTE Y CONFECCIÓN (MAQUILA) — DISTRIDOSE S.A.S.",
+            f"SERGEM MENSAJERÍA S.A.S. (NIT 900561833-1) | Fecha: {date.today().strftime('%d/%m/%Y')} | Solicitado por: {usuario_nombre}",
+            7.54
+        ),
+        Spacer(1, 8)
+    ]
+
+    meta_tbl = Table([
+        [Paragraph("<b>Taller / Proveedor:</b> DISTRIDOSE S.A.S. (NIT 900.606.587-8)", st_cell),
+         Paragraph("<b>Contacto:</b> Jesús Arbey Celis · contabilidad@distridose.com", st_cell)],
+        [Paragraph("<b>Modalidad:</b> Corte y Confección con tela suministrada por SERGEM", st_cell),
+         Paragraph("<b>Entrega esperada:</b> 30 días · Facturar a: asisgerencia@sergemsas.com", st_cell)]
+    ], colWidths=[3.77*inch, 3.77*inch])
+    meta_tbl.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.5, c_border),
+        ("INNERGRID", (0, 0), (-1, -1), 0.35, c_border),
+        ("BACKGROUND", (0, 0), (-1, -1), c_zebra),
+        ("PADDING", (0, 0), (-1, -1), 5),
+    ]))
+    story.append(meta_tbl)
+
+    # 1. Detalle de Corte y Confección por Talla (sin precios de Bellatela)
+    story.append(Paragraph("1. DETALLE DE PRENDAS A CONFECCIONAR POR TALLA", st_sec))
+    rows_d = [[Paragraph(h, st_th) for h in ["Descripción", "Talla", "Tela", "m/Und", "Cant.", "Tela (m)", "Maquila Unit.", "Subtotal Maquila"]]]
+    tot_und = 0
+    tot_mts = 0.0
+    tot_maq = 0.0
+    for _, r in df_bom_sel.iterrows():
+        es_prot = (str(r["DESCRIPCION"]) == "PROTECTOR DE CAMISA")
+        q = int(r["PEDIDO_TOTAL"])
+        m_tot = float(r["TELA_TOTAL"])
+        tarifa = 0.0 if es_prot else (c_maq_cam if str(r["TIPO_MAQUILA"]) == "CAMISA" else c_maq_pan)
+        sub_m = q * tarifa
+        if not es_prot:
+            tot_und += q
+        tot_mts += m_tot
+        tot_maq += sub_m
+        rows_d.append([
+            Paragraph(limpiar_texto_pdf(r["DESCRIPCION"]), st_bold if es_prot else st_cell),
+            Paragraph(limpiar_texto_pdf(r["TALLA"]), st_bold),
+            Paragraph(limpiar_texto_pdf(r["TIPO_TELA"]), st_cell),
+            Paragraph(f"{float(r['CANT_TELA_UND']):.2f}", st_cell),
+            Paragraph(f"<b>{q}</b>", st_bold),
+            Paragraph(f"{m_tot:.2f}", st_cell),
+            Paragraph(fmt_cop(tarifa) if tarifa > 0 else "Incluido", st_cell),
+            Paragraph(fmt_cop(sub_m) if sub_m > 0 else "$0", st_bold if sub_m > 0 else st_cell),
+        ])
+    rows_d.append([
+        Paragraph("<b>TOTAL MAQUILA (SIN IVA)</b>", st_bold), "", "", "",
+        Paragraph(f"<b>{tot_und}</b>", st_bold), Paragraph(f"<b>{tot_mts:.2f}</b>", st_bold), "",
+        Paragraph(f"<b>{fmt_cop(tot_maq)}</b>", st_bold)
+    ])
+    rows_d.append([
+        Paragraph(f"<b>TOTAL MAQUILA CON IVA ({iva_pct}%)</b>", st_bold), "", "", "", "", "", "",
+        Paragraph(f"<b>{fmt_cop(tot_maq * mult_iva)}</b>", st_bold)
+    ])
+
+    t_d = Table(rows_d, colWidths=[1.85*inch, 0.52*inch, 0.78*inch, 0.55*inch, 0.58*inch, 0.72*inch, 1.10*inch, 1.44*inch], repeatRows=1)
+    t_d.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), c_slate),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -3), [colors.white, c_zebra]),
+        ("BACKGROUND", (0, -2), (-1, -2), colors.HexColor("#E2E8F0")),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#FFF1F2")),
+        ("GRID", (0, 0), (-1, -1), 0.35, c_border),
+        ("ALIGN", (1, 0), (5, -1), "CENTER"),
+        ("ALIGN", (6, 1), (7, -1), "RIGHT"),
+        ("PADDING", (0, 0), (-1, -1), 3.5),
+    ]))
+    story.append(t_d)
+
+    # 2. Resumen Físico de Tela Suministrada (solo metros)
+    story.append(Spacer(1, 6))
+    story.append(Paragraph("2. RESUMEN DE TELA SUMINISTRADA POR SERGEM PARA EL CORTE", st_sec))
+    rows_t = [[Paragraph(h, st_th) for h in ["Tipo de Tela", "Consumo Requerido", "Saldo en Taller", "Tela Nueva a Enviar", "Rollos Aprox."]]]
+    if resumen_bom.get("ox_bruto", 0) > 0:
+        rows_t.append([
+            Paragraph("<b>OXFORD CAMISERO CELESTE</b>", st_bold),
+            Paragraph(f"{resumen_bom['ox_bruto']:.2f} m", st_cell),
+            Paragraph(f"{resumen_bom['saldo_ox']:.2f} m", st_cell),
+            Paragraph(f"<b>{resumen_bom['ox_neto']:.2f} m</b>", st_bold),
+            Paragraph(str(resumen_bom["rollos_ox"]), st_cell),
+        ])
+    if resumen_bom.get("mm_bruto", 0) > 0:
+        rows_t.append([
+            Paragraph("<b>MINIMATT PLUSS TURQUI OSCURO</b>", st_bold),
+            Paragraph(f"{resumen_bom['mm_bruto']:.2f} m", st_cell),
+            Paragraph(f"{resumen_bom['saldo_mm']:.2f} m", st_cell),
+            Paragraph(f"<b>{resumen_bom['mm_neto']:.2f} m</b>", st_bold),
+            Paragraph(str(resumen_bom["rollos_mm"]), st_cell),
+        ])
+    t_t = Table(rows_t, colWidths=[2.64*inch, 1.30*inch, 1.20*inch, 1.40*inch, 1.00*inch])
+    t_t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), c_red),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_zebra]),
+        ("GRID", (0, 0), (-1, -1), 0.35, c_border),
+        ("ALIGN", (1, 0), (4, -1), "CENTER"),
+        ("PADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(t_t)
+    story.append(Spacer(1, 28))
+
+    firmas = Table([[
+        Paragraph("______________________________<br/><b>Autorizado por SERGEM S.A.S.</b>", st_cell),
+        Paragraph("______________________________<br/><b>Recibido Taller (Distridose S.A.S.)</b>", st_cell)
+    ]], colWidths=[3.77*inch, 3.77*inch])
+    firmas.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "CENTER")]))
+    story.append(firmas)
     doc.build(story)
     return buf.getvalue()
 
@@ -3045,37 +3799,82 @@ def render_tab_gerencia_costos():
 
     st.divider()
 
-    # Tabla principal de Costos Unitarios (sin bloques de texto largos)
-    st.markdown("#### 🏷️ Costos Unitarios por Prenda")
-    if alcance_filtro == "Solo Administrativo":
-        if grp_cos.empty:
-            st.info("No hay prendas administrativas costeadas actualmente.")
+    # Tabla principal de Costos Unitarios con vista alternable: Resumen por Prenda vs Discriminado por Talla
+    vh1, vh2 = st.columns([1.4, 1.6])
+    vh1.markdown("#### 🏷️ Costos Unitarios")
+    vista_costos = vh2.radio(
+        "Nivel de detalle:",
+        ["📋 Resumen por Prenda", "📐 Discriminado por Talla"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="ger_vista_costos"
+    )
+
+    if vista_costos == "📋 Resumen por Prenda":
+        if alcance_filtro == "Solo Administrativo":
+            if grp_cos.empty:
+                st.info("No hay prendas administrativas costeadas actualmente.")
+            else:
+                st.dataframe(
+                    grp_cos[["CATEGORIA", "LINEA_COSTO", "UNIDAD", "COSTO_SIN_IVA", "IVA_VALOR", "COSTO_CON_IVA", "LEAD_TIME", "STOCK_NUEVO", "PROVEEDOR"]],
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "COSTO_SIN_IVA": st.column_config.NumberColumn("Sin IVA ($)", format="$%d"),
+                        "IVA_VALOR": st.column_config.NumberColumn(f"IVA {int(iva_def)}% ($)", format="$%d"),
+                        "COSTO_CON_IVA": st.column_config.NumberColumn("Con IVA ($)", format="$%d"),
+                    }
+                )
         else:
             st.dataframe(
-                grp_cos[["CATEGORIA", "LINEA_COSTO", "UNIDAD", "COSTO_SIN_IVA", "IVA_VALOR", "COSTO_CON_IVA", "LEAD_TIME", "STOCK_NUEVO", "PROVEEDOR"]],
-                use_container_width=True, hide_index=True,
+                df_exp,
+                use_container_width=True,
+                hide_index=True,
                 column_config={
+                    "PRENDA": st.column_config.TextColumn("Prenda / Modalidad", width="medium"),
+                    "MODALIDAD": st.column_config.TextColumn("Esquema", width="small"),
+                    "COMPOSICION": st.column_config.TextColumn("Desglose y Proveedores", width="large"),
                     "COSTO_SIN_IVA": st.column_config.NumberColumn("Sin IVA ($)", format="$%d"),
-                    "IVA_VALOR": st.column_config.NumberColumn(f"IVA {int(iva_def)}% ($)", format="$%d"),
+                    "IVA": st.column_config.NumberColumn(f"IVA {int(iva_def)}% ($)", format="$%d"),
                     "COSTO_CON_IVA": st.column_config.NumberColumn("Con IVA ($)", format="$%d"),
+                    "ENTREGA": st.column_config.TextColumn("Entrega"),
+                    "STOCK": st.column_config.NumberColumn("Stock"),
                 }
             )
     else:
-        st.dataframe(
-            df_exp,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "PRENDA": st.column_config.TextColumn("Prenda / Modalidad", width="medium"),
-                "MODALIDAD": st.column_config.TextColumn("Esquema", width="small"),
-                "COMPOSICION": st.column_config.TextColumn("Desglose y Proveedores", width="large"),
-                "COSTO_SIN_IVA": st.column_config.NumberColumn("Sin IVA ($)", format="$%d"),
-                "IVA": st.column_config.NumberColumn(f"IVA {int(iva_def)}% ($)", format="$%d"),
-                "COSTO_CON_IVA": st.column_config.NumberColumn("Con IVA ($)", format="$%d"),
-                "ENTREGA": st.column_config.TextColumn("Entrega"),
-                "STOCK": st.column_config.NumberColumn("Stock"),
-            }
-        )
+        ft1, ft2 = st.columns([1.8, 1.2])
+        inc_prot_cost = ft2.checkbox("Incluir Protector de Camisa (0,06 m)", value=True, key="ger_inc_prot_talla")
+        df_ct_ui = _construir_costeo_por_tallas(df_sku, iva_pct=iva_def, inc_protector=inc_prot_cost, filtro_alcance=alcance_filtro)
+        if df_ct_ui.empty:
+            st.info("No hay SKUs costeados para el filtro seleccionado.")
+        else:
+            prendas_opts = ["Todas las Prendas"] + sorted(df_ct_ui["PRENDA"].unique().tolist())
+            prenda_sel_t = ft1.selectbox("Filtrar por prenda:", prendas_opts, label_visibility="collapsed", key="ger_filt_prenda_talla")
+            df_ct_show = df_ct_ui if prenda_sel_t == "Todas las Prendas" else df_ct_ui[df_ct_ui["PRENDA"] == prenda_sel_t]
+
+            st.dataframe(
+                df_ct_show[[
+                    "SKU", "PRENDA", "TALLA", "TIPO_TELA", "TELA_TOTAL_M",
+                    "COSTO_TELA_SIN_IVA", "COSTO_MAQ_COMPRA_SIN_IVA",
+                    "COSTO_TECNICO_SIN_IVA", "IVA_TECNICO", "COSTO_TECNICO_CON_IVA",
+                    "CPP_BODEGA_SIN_IVA", "STOCK_NUEVO"
+                ]],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "SKU": st.column_config.TextColumn("SKU", width="small"),
+                    "PRENDA": st.column_config.TextColumn("Prenda", width="medium"),
+                    "TALLA": st.column_config.TextColumn("Talla", width="small"),
+                    "TIPO_TELA": st.column_config.TextColumn("Tela", width="small"),
+                    "TELA_TOTAL_M": st.column_config.NumberColumn("Tela (m)", format="%.2f"),
+                    "COSTO_TELA_SIN_IVA": st.column_config.NumberColumn("Costo Tela", format="$%d"),
+                    "COSTO_MAQ_COMPRA_SIN_IVA": st.column_config.NumberColumn("Maquila / Compra", format="$%d"),
+                    "COSTO_TECNICO_SIN_IVA": st.column_config.NumberColumn("Unit. Sin IVA", format="$%d"),
+                    "IVA_TECNICO": st.column_config.NumberColumn(f"IVA {int(iva_def)}%", format="$%d"),
+                    "COSTO_TECNICO_CON_IVA": st.column_config.NumberColumn("Unit. Con IVA", format="$%d"),
+                    "CPP_BODEGA_SIN_IVA": st.column_config.NumberColumn("CPP Bodega", format="$%d"),
+                    "STOCK_NUEVO": st.column_config.NumberColumn("Stock"),
+                }
+            )
 
     st.divider()
 
@@ -4904,61 +5703,140 @@ def render_tab_requisiciones():
             }
 
             st.write("")
-            eb1, eb2, eb3 = st.columns([1.3, 1.3, 1.4])
-            with eb1:
-                if OPENPYXL_OK:
-                    xls_bom = generar_solicitud_telas_maquila_excel(df_sel_full, resumen_bom, user["nombre"])
-                    st.download_button(
-                        "📗 Descargar Solicitud Tela + Maquila (.XLSX)",
-                        data=xls_bom,
-                        file_name=f"SOLICITUD_TELAS_MAQUILA_SERGEM_{date.today().strftime('%Y%m%d')}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        type="primary",
-                        use_container_width=True,
-                        key="dl_bom_xlsx"
-                    )
-            with eb2:
-                if REPORTLAB_OK:
-                    pdf_bom = generar_solicitud_telas_maquila_pdf(df_sel_full, resumen_bom, user["nombre"])
-                    st.download_button(
-                        "📕 Descargar Orden Tela + Maquila (.PDF)",
-                        data=pdf_bom,
-                        file_name=f"ORDEN_TELAS_MAQUILA_SERGEM_{date.today().strftime('%Y%m%d')}.pdf",
-                        mime="application/pdf",
-                        use_container_width=True,
-                        key="dl_bom_pdf"
-                    )
-            with eb3:
-                if st.button("📨 Guardar como Requisición Formal", use_container_width=True, key="btn_bom_save_req"):
-                    items_r_bom = []
-                    for _, rr in df_sel.iterrows():
-                        c_unit_est = round(float(rr["COSTO_TOTAL_SIN_IVA"]) / max(1, int(rr["PEDIDO_TOTAL"])))
-                        items_r_bom.append({
-                            "sku": rr["SKU"], "prenda": rr["DESCRIPCION"], "talla": str(rr["TALLA"]),
-                            "stock_actual": int(rr["STOCK"]), "rop": int(rr["ROP"]),
-                            "cantidad": int(rr["PEDIDO_TOTAL"]), "costo_estimado": float(c_unit_est)
-                        })
-                    obs_bom_req = (
-                        f"Producción Tela + Maquila | Bellatela: Oxford {ox_neto:.2f}m ({rollos_ox} rollos), "
-                        f"Minimatt {mm_neto:.2f}m ({rollos_mm} rollos) | Distridose: {und_cam} camisas, {und_pan} pantalones."
-                    )
-                    try:
-                        res = enviar_post_inv({
-                            "action": "crear_requisicion",
-                            "actor": user["nombre"],
-                            "prioridad": "ALTA",
-                            "proveedor_sugerido": "BELLATELA S.A.S. + DISTRIDOSE S.A.S.",
-                            "total_unidades": int(und_cam + und_pan),
-                            "costo_estimado": int(round(lote_sub)),
-                            "observaciones": obs_bom_req,
-                            "items": items_r_bom
-                        }, "⏳ Guardando requisición de producción...")
-                        limpiar_cache()
-                        st.success(f"✅ Requisición **{res['id_requisicion']}** guardada en la bandeja de aprobación.")
-                        time.sleep(1.2)
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Error guardando requisición: {e}")
+            st.markdown("#### 📤 Documentos Independientes por Proveedor (Listos para Enviar)")
+            hoy_tag = date.today().strftime("%Y%m%d")
+            sp_bel, sp_dis = st.columns(2, gap="large")
+
+            # --- BLOQUE 1: BELLATELA S.A.S. (SOLO COMPRA DE TELAS) ---
+            with sp_bel:
+                with st.container(border=True):
+                    st.markdown("##### 🧵 1. Compra de Telas — BELLATELA S.A.S.")
+                    st.caption("Documento exclusivo de metros y rollos de tela (sin tarifas de confección ni datos de Distridose).")
+                    hay_tela_pedir = (ox_neto > 0 or mm_neto > 0)
+                    if not hay_tela_pedir:
+                        st.info("Con el saldo en taller se cubre este lote (0 m nuevos por comprar a Bellatela).")
+                    else:
+                        bb1, bb2 = st.columns(2)
+                        if REPORTLAB_OK:
+                            pdf_bel = generar_solicitud_bellatela_pdf(resumen_bom, user["nombre"])
+                            bb1.download_button(
+                                "📕 Solicitud Bellatela (.PDF)",
+                                data=pdf_bel,
+                                file_name=f"SOLICITUD_TELAS_BELLATELA_{hoy_tag}.pdf",
+                                mime="application/pdf",
+                                type="primary",
+                                use_container_width=True,
+                                key="dl_bel_pdf"
+                            )
+                        if OPENPYXL_OK:
+                            xls_bel = generar_solicitud_bellatela_excel(resumen_bom, user["nombre"])
+                            bb2.download_button(
+                                "📗 Solicitud Bellatela (.XLSX)",
+                                data=xls_bel,
+                                file_name=f"SOLICITUD_TELAS_BELLATELA_{hoy_tag}.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                use_container_width=True,
+                                key="dl_bel_xlsx"
+                            )
+                        if st.button("📨 Crear Requisición Formal — Bellatela", use_container_width=True, key="btn_req_bel"):
+                            items_bel = []
+                            if ox_neto > 0:
+                                items_bel.append({"sku": "TEL-OXF-094309", "prenda": "OXFORD CAMISERO CELESTE (MTS)", "talla": f"{rollos_ox} rollos", "stock_actual": saldo_ox, "rop": 0, "cantidad": int(math.ceil(ox_neto)), "costo_estimado": float(precio_ox)})
+                            if mm_neto > 0:
+                                items_bel.append({"sku": "TEL-MIN-087866", "prenda": "MINIMATT PLUSS TURQUI OSCURO (MTS)", "talla": f"{rollos_mm} rollos", "stock_actual": saldo_mm, "rop": 0, "cantidad": int(math.ceil(mm_neto)), "costo_estimado": float(precio_mm)})
+                            try:
+                                res_b = enviar_post_inv({
+                                    "action": "crear_requisicion",
+                                    "actor": user["nombre"],
+                                    "prioridad": "ALTA",
+                                    "proveedor_sugerido": "BELLATELA S.A.S. (TELAS)",
+                                    "total_unidades": int(math.ceil(ox_neto + mm_neto)),
+                                    "costo_estimado": int(round(bellatela_sub)),
+                                    "observaciones": f"Compra de telas | Oxford: {ox_neto:.2f} m ({rollos_ox} rollos) | Minimatt: {mm_neto:.2f} m ({rollos_mm} rollos)",
+                                    "items": items_bel
+                                }, "⏳ Creando requisición para Bellatela...")
+                                limpiar_cache()
+                                st.success(f"✅ Requisición **{res_b['id_requisicion']}** creada para Bellatela S.A.S.")
+                                time.sleep(1.0)
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Error: {e}")
+
+            # --- BLOQUE 2: DISTRIDOSE S.A.S. (SOLO CORTE Y CONFECCIÓN / MAQUILA) ---
+            with sp_dis:
+                with st.container(border=True):
+                    st.markdown("##### ✂️ 2. Corte y Confección — DISTRIDOSE S.A.S.")
+                    st.caption("Orden exclusiva de corte por talla, tela suministrada (metros) y maquila (sin precios de Bellatela).")
+                    bd1, bd2 = st.columns(2)
+                    if REPORTLAB_OK:
+                        pdf_dis = generar_orden_distridose_pdf(df_sel_full, resumen_bom, user["nombre"])
+                        bd1.download_button(
+                            "📕 Orden Distridose (.PDF)",
+                            data=pdf_dis,
+                            file_name=f"ORDEN_CONFECCION_DISTRIDOSE_{hoy_tag}.pdf",
+                            mime="application/pdf",
+                            type="primary",
+                            use_container_width=True,
+                            key="dl_dis_pdf"
+                        )
+                    if OPENPYXL_OK:
+                        xls_dis = generar_orden_distridose_excel(df_sel_full, resumen_bom, user["nombre"])
+                        bd2.download_button(
+                            "📗 Orden Distridose (.XLSX)",
+                            data=xls_dis,
+                            file_name=f"ORDEN_CONFECCION_DISTRIDOSE_{hoy_tag}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                            key="dl_dis_xlsx"
+                        )
+                    if st.button("📨 Crear Requisición Formal — Distridose", use_container_width=True, key="btn_req_dis"):
+                        items_dis = []
+                        for _, rr in df_sel.iterrows():
+                            tar_m = float(maq_cam if rr["TIPO_MAQUILA"] == "CAMISA" else maq_pan)
+                            items_dis.append({
+                                "sku": rr["SKU"], "prenda": f"MAQUILA {rr['DESCRIPCION']}", "talla": str(rr["TALLA"]),
+                                "stock_actual": int(rr["STOCK"]), "rop": int(rr["ROP"]),
+                                "cantidad": int(rr["PEDIDO_TOTAL"]), "costo_estimado": tar_m
+                            })
+                        try:
+                            res_d = enviar_post_inv({
+                                "action": "crear_requisicion",
+                                "actor": user["nombre"],
+                                "prioridad": "ALTA",
+                                "proveedor_sugerido": "DISTRIDOSE S.A.S. (CONFECCIÓN)",
+                                "total_unidades": int(und_cam + und_pan),
+                                "costo_estimado": int(round(distridose_sub)),
+                                "observaciones": f"Orden de maquila | {und_cam} camisas/blusas + {und_pan} pantalones | Tela asignada: Oxford {ox_bruto:.2f}m, Minimatt {mm_bruto:.2f}m",
+                                "items": items_dis
+                            }, "⏳ Creando requisición para Distridose...")
+                            limpiar_cache()
+                            st.success(f"✅ Requisición **{res_d['id_requisicion']}** creada para Distridose S.A.S.")
+                            time.sleep(1.0)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error: {e}")
+
+            # Descarga opcional consolidada (ZIP con los archivos separados + Control Interno SERGEM)
+            paq_archivos = []
+            if REPORTLAB_OK and (ox_neto > 0 or mm_neto > 0):
+                paq_archivos.append({"filename": f"01_BELLATELA/SOLICITUD_TELAS_BELLATELA_{hoy_tag}.pdf", "bytes": generar_solicitud_bellatela_pdf(resumen_bom, user["nombre"])})
+            if OPENPYXL_OK and (ox_neto > 0 or mm_neto > 0):
+                paq_archivos.append({"filename": f"01_BELLATELA/SOLICITUD_TELAS_BELLATELA_{hoy_tag}.xlsx", "bytes": generar_solicitud_bellatela_excel(resumen_bom, user["nombre"])})
+            if REPORTLAB_OK:
+                paq_archivos.append({"filename": f"02_DISTRIDOSE/ORDEN_CONFECCION_DISTRIDOSE_{hoy_tag}.pdf", "bytes": generar_orden_distridose_pdf(df_sel_full, resumen_bom, user["nombre"])})
+            if OPENPYXL_OK:
+                paq_archivos.append({"filename": f"02_DISTRIDOSE/ORDEN_CONFECCION_DISTRIDOSE_{hoy_tag}.xlsx", "bytes": generar_orden_distridose_excel(df_sel_full, resumen_bom, user["nombre"])})
+                paq_archivos.append({"filename": f"03_CONTROL_INTERNO_SERGEM/CONSOLIDADO_LOTE_COSTOS_{hoy_tag}.xlsx", "bytes": generar_solicitud_telas_maquila_excel(df_sel_full, resumen_bom, user["nombre"])})
+
+            if paq_archivos:
+                st.download_button(
+                    "📦 Descargar Paquete Completo Separado por Carpetas (.ZIP: Bellatela + Distridose + Control Interno)",
+                    data=empaquetar_actas_zip(paq_archivos),
+                    file_name=f"PAQUETE_COMPRA_DOTACION_SEPARADO_{hoy_tag}.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                    key="dl_bom_zip_sep"
+                )
 
 # ==============================================================================
 # PESTAÑA 7: KARDEX, CATÁLOGO (COSTOS / ROP) Y CONTEO FÍSICO
