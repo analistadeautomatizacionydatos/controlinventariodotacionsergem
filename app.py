@@ -29,6 +29,18 @@ except Exception:
     PIL_OK = False
 
 try:
+    import pdfplumber
+    PDFPLUMBER_OK = True
+except Exception:
+    PDFPLUMBER_OK = False
+
+try:
+    from pypdf import PdfReader
+    PYPDF_OK = True
+except Exception:
+    PYPDF_OK = False
+
+try:
     from reportlab.lib.pagesizes import letter, landscape
     from reportlab.lib import colors
     from reportlab.lib.units import inch
@@ -3487,7 +3499,8 @@ defaults_ss = {
     "ultimo_aviso_dev": None,
     "dev_prefill": {},
     "bom_cantidades": {},
-    "bom_editor_nonce": 0
+    "bom_editor_nonce": 0,
+    "ocr_ultimo_resumen": None
 }
 for k, v in defaults_ss.items():
     if k not in st.session_state:
@@ -4658,6 +4671,374 @@ def _preparar_grupos_skus(df_base, filtro_gen="Todos"):
     )
     return df_f, grupos_meta
 
+def _parse_num_factura(s):
+    if s is None:
+        return 0.0
+    txt = str(s).strip().replace("$", "").replace(" ", "")
+    if "," in txt and "." in txt:
+        if txt.rfind(",") > txt.rfind("."):
+            txt = txt.replace(".", "").replace(",", ".")
+        else:
+            txt = txt.replace(",", "")
+    elif "," in txt:
+        parts = txt.split(",")
+        if len(parts[-1]) == 2:
+            txt = txt.replace(",", ".")
+        else:
+            txt = txt.replace(",", "")
+    try:
+        return float(txt)
+    except Exception:
+        return 0.0
+
+def _ocr_imagen_nube_o_local(raw_bytes, filename="factura.jpg", mime_type="image/jpeg"):
+    """
+    Extrae texto de una foto o PDF escaneado sin saturar memoria en Streamlit Cloud:
+    1. Si existe GEMINI_API_KEY en Secrets, usa Gemini Vision.
+    2. Si no, usa OCR.space API (nivel gratuito) o pytesseract/easyocr si están instalados localmente.
+    """
+    # Comprimir imagen si es muy pesada para envío rápido
+    img_bytes = raw_bytes
+    img_mime = mime_type
+    img_name = filename
+    if PIL_OK and mime_type.startswith("image/"):
+        try:
+            im = Image.open(io.BytesIO(raw_bytes))
+            if im.mode in ("RGBA", "P"):
+                im = im.convert("RGB")
+            im.thumbnail((1800, 1800))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85, optimize=True)
+            img_bytes = buf.getvalue()
+            img_mime = "image/jpeg"
+            img_name = os.path.splitext(filename)[0] + ".jpg"
+        except Exception:
+            pass
+
+    # Opción 1: Gemini Vision (si está configurado en Secrets)
+    gem_key = st.secrets.get("GEMINI_API_KEY", "")
+    if gem_key:
+        try:
+            b64_img = base64.b64encode(img_bytes).decode("utf-8")
+            url_g = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gem_key}"
+            payload_g = {
+                "contents": [{
+                    "parts": [
+                        {"text": "Transcribe literalmente todo el texto, códigos, tallas, cantidades, precios unitarios y totales de esta factura en formato tabular claro sin omitir líneas."},
+                        {"inline_data": {"mime_type": img_mime, "data": b64_img}}
+                    ]
+                }]
+            }
+            rg = requests.post(url_g, json=payload_g, timeout=45)
+            if rg.status_code == 200:
+                dg = rg.json()
+                txt_g = dg["candidates"][0]["content"]["parts"][0]["text"]
+                if txt_g.strip():
+                    return txt_g, "Gemini Vision OCR"
+        except Exception:
+            pass
+
+    # Opción 2: OCR.space API (gratuita, sin dependencias pesadas en Streamlit Cloud)
+    try:
+        ocr_key = st.secrets.get("OCR_SPACE_API_KEY", "helloworld")
+        resp_o = requests.post(
+            "https://api.ocr.space/parse/image",
+            files={"file": (img_name, img_bytes, img_mime)},
+            data={"apikey": ocr_key, "language": "spa", "isTable": "true", "OCREngine": "2"},
+            timeout=45
+        )
+        if resp_o.status_code == 200:
+            do = resp_o.json()
+            parsed_list = do.get("ParsedResults") or []
+            txt_o = "\n".join(p.get("ParsedText", "") for p in parsed_list).strip()
+            if txt_o:
+                return txt_o, "OCR.space (Nube)"
+    except Exception:
+        pass
+
+    # Opción 3: Fallback local si corre en PC con pytesseract o easyocr
+    if PIL_OK and mime_type.startswith("image/"):
+        try:
+            import pytesseract
+            im = Image.open(io.BytesIO(img_bytes))
+            txt_t = pytesseract.image_to_string(im, lang="spa")
+            if txt_t.strip():
+                return txt_t, "Tesseract Local"
+        except Exception:
+            pass
+
+    return "", "Sin texto OCR"
+
+def _extraer_texto_soporte_factura(uploaded_file):
+    """
+    Lee el texto de una factura digital PDF (instantáneo y 100% exacto) o ejecuta OCR si es foto/escaneo.
+    Retorna (texto_extraido, metodo_usado).
+    """
+    raw_bytes = uploaded_file.getvalue()
+    fname = uploaded_file.name
+    mime = uploaded_file.type or ""
+
+    if fname.lower().endswith(".pdf") or "pdf" in mime.lower():
+        txt_pdf = ""
+        if PDFPLUMBER_OK:
+            try:
+                with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+                    txt_pdf = "\n".join(p.extract_text() or "" for p in pdf.pages).strip()
+            except Exception:
+                txt_pdf = ""
+        if not txt_pdf and PYPDF_OK:
+            try:
+                reader = PdfReader(io.BytesIO(raw_bytes))
+                txt_pdf = "\n".join(p.extract_text() or "" for p in reader.pages).strip()
+            except Exception:
+                txt_pdf = ""
+        if len(txt_pdf) >= 40:
+            return txt_pdf, "PDF Digital (Exacto)"
+        # Si el PDF es un escaneo sin capa de texto, enviarlo a OCR
+        txt_ocr, met_ocr = _ocr_imagen_nube_o_local(raw_bytes, filename=fname, mime_type="application/pdf")
+        return txt_ocr, met_ocr
+
+    return _ocr_imagen_nube_o_local(raw_bytes, filename=fname, mime_type=mime or "image/jpeg")
+
+def _parsear_factura_sergem(raw_text):
+    """
+    Interpreta el texto extraído de facturas de proveedores de SERGEM:
+    - BELLATELA S.A.S. (Telas Oxford y Minimatt)
+    - DISTRIDOSE S.A.S. (Corte/Confección Maquila y Pantalón Ribete)
+    - DOTAKONDOR S.A.S. (Botas de Seguridad Caña Baja y Alta 8")
+    - Proveedores generales (extracción genérica por descripción/talla/cantidad/valor)
+    """
+    txt_up = str(raw_text or "").upper()
+    res = {
+        "proveedor": "",
+        "nit": "",
+        "tipo_doc": "Factura Electrónica",
+        "num_factura": "",
+        "fecha": "",
+        "iva_pct": 19,
+        "es_tela": False,
+        "telas": [],
+        "items": [],
+        "subtotal_pdf": 0.0
+    }
+
+    # 1. BELLATELA S.A.S. (TELAS)
+    if "800138082" in txt_up or "BELLATELA" in txt_up:
+        res["proveedor"] = "BELLATELA S.A.S. (TELAS)"
+        res["nit"] = "800138082-1"
+        res["es_tela"] = True
+
+        m_fac = re.search(r"NUMERO:\s*([A-Z0-9\-]+)", txt_up)
+        if m_fac:
+            res["num_factura"] = m_fac.group(1).strip()
+
+        m_fec = re.search(r"FECHA DE EMISION:\s*(\d{4})-([A-Z]{3})-(\d{2})", txt_up)
+        meses_map = {"ENE":"01","FEB":"02","MAR":"03","ABR":"04","MAY":"05","JUN":"06","JUL":"07","AGO":"08","SEP":"09","OCT":"10","NOV":"11","DIC":"12"}
+        if m_fec and m_fec.group(2) in meses_map:
+            res["fecha"] = f"{m_fec.group(1)}-{meses_map[m_fec.group(2)]}-{m_fec.group(3)}"
+
+        acum_tela = {}
+        for m in re.finditer(r"(\d{3})\s+(\d{6})\s+([A-Z0-9\s]+?)\s+\d{2}\s+([\d.,]+)\s+MTS\s+([\d.,]+)\s+[\d.,]+\s+([\d.,]+)", txt_up):
+            cod = m.group(2)
+            desc = re.sub(r"\s+", " ", m.group(3)).strip()
+            mts = _parse_num_factura(m.group(4))
+            base_lin = _parse_num_factura(m.group(6))
+            tipo_t = "OXFORD" if ("OXFORD" in desc or cod == "094309") else ("MINIMATT" if ("MINIMATT" in desc or cod == "087866") else desc)
+            if tipo_t not in acum_tela:
+                acum_tela[tipo_t] = {"cod": cod, "desc": desc, "tipo_tela": tipo_t, "metros": 0.0, "base_sin_iva": 0.0}
+            acum_tela[tipo_t]["metros"] = round(acum_tela[tipo_t]["metros"] + mts, 3)
+            acum_tela[tipo_t]["base_sin_iva"] = round(acum_tela[tipo_t]["base_sin_iva"] + base_lin, 2)
+
+        for t_info in acum_tela.values():
+            t_info["precio_m_sin_iva"] = round(t_info["base_sin_iva"] / t_info["metros"], 2) if t_info["metros"] > 0 else 0.0
+            res["telas"].append(t_info)
+
+        res["subtotal_pdf"] = sum(x["base_sin_iva"] for x in res["telas"])
+        return res
+
+    # 2. DOTAKONDOR S.A.S. (CALZADO)
+    if "800204486" in txt_up or "DOTAKONDOR" in txt_up or "CALZADOKONDOR" in txt_up:
+        res["proveedor"] = "DOTAKONDOR S.A.S. (CALZADO)"
+        res["nit"] = "800204486-4"
+
+        m_fac = re.search(r"FACTURA ELECTR[ÓO]NICA DE VENTA\s+([A-Z0-9\s\-]+?)\n", txt_up)
+        if m_fac:
+            res["num_factura"] = re.sub(r"\s+", " ", m_fac.group(1)).strip()
+        else:
+            m_f2 = re.search(r"\b(EMED\s*\d+)\b", txt_up)
+            if m_f2:
+                res["num_factura"] = m_f2.group(1).strip()
+
+        m_fec = re.search(r"(\d{2})/(\d{2})/(\d{4})\s+\d{2}:\d{2}:\d{2}", txt_up)
+        if m_fec:
+            res["fecha"] = f"{m_fec.group(3)}-{m_fec.group(2)}-{m_fec.group(1)}"
+
+        acum_kon = {}
+        for m in re.finditer(r"(?:^|\n)\s*(\d{1,2})\s+(1725500|1731501|\d{7})\s+(\d{2})\s+(.+?)\s+(\d+)\s+([\d.,]+)\s+(19|0|5)\s+([\d.,]+)\s+([\d.,]+)", txt_up):
+            cod = m.group(2)
+            talla = m.group(3).strip()
+            desc = m.group(4).strip()
+            cant = int(m.group(5))
+            vr_unit = _parse_num_factura(m.group(6))
+
+            if cod == "1731501" or "ALTA" in desc or "8 PULGADAS" in desc:
+                sku = f"BOT-H-{talla}"
+                prenda = "BOTAS SEGURIDAD"
+                genero = "HOMBRE"
+            else:
+                sku = f"BCB-U-{talla}"
+                prenda = "BOTAS CAÑA BAJA"
+                genero = "UNISEX"
+
+            if sku not in acum_kon:
+                acum_kon[sku] = {
+                    "sku": sku, "prenda": prenda, "genero": genero, "talla": talla,
+                    "cantidad": 0, "cant_maquila": 0, "subtotal_maq_o_comp": 0.0,
+                    "costo_unitario": round(vr_unit), "modalidad": "COMPRA_DIRECTA"
+                }
+            acum_kon[sku]["cantidad"] += cant
+            acum_kon[sku]["subtotal_maq_o_comp"] += cant * round(vr_unit)
+
+        res["items"] = list(acum_kon.values())
+        res["subtotal_pdf"] = sum(x["subtotal_maq_o_comp"] for x in res["items"])
+        return res
+
+    # 3. DISTRIDOSE S.A.S. (CONFECCIÓN / RIBETE)
+    if "900,606,587" in txt_up or "900606587" in txt_up or "DISTRIDOSE" in txt_up:
+        res["proveedor"] = "DISTRIDOSE S.A.S. (CONFECCIÓN)"
+        res["nit"] = "900.606.587-8"
+
+        m_fac = re.search(r"N[°º]\s*([A-Z0-9\-]+)", txt_up)
+        if m_fac:
+            res["num_factura"] = m_fac.group(1).strip()
+
+        m_fec = re.search(r"FECHA\s+(\d{2})/(\d{2})/(\d{4})", txt_up)
+        if m_fec:
+            res["fecha"] = f"{m_fec.group(3)}-{m_fec.group(2)}-{m_fec.group(1)}"
+
+        acum_items = {}
+        pattern_item = re.compile(
+            r"(?:^|\n)\s*(\d{1,2})\s+(\d{7,10})\s+(910|912|037|\d{3})\s+(.+?)(?=(?:\n\s*\d{1,2}\s+\d{7,10}\s+\d{3}\s+)|\nDESPACHO A|\Z)",
+            re.DOTALL
+        )
+        for m in pattern_item.finditer(txt_up):
+            cod = m.group(3).strip()
+            bloque = m.group(4)
+
+            m_num = re.search(r"([\d.,]+)\s+([\d.,]+)\s+[\d.,]+\s+(\d{1,2}(?:\.\d+)?)\s+[\d.,]+\s+([\d.,]+)", bloque)
+            if not m_num:
+                continue
+            vr_unit = _parse_num_factura(m_num.group(1))
+            cant = int(round(_parse_num_factura(m_num.group(2))))
+
+            m_talla = re.search(r"TALLA:\s*([A-Z0-9]+)", bloque)
+            talla = m_talla.group(1).strip() if m_talla else "UNICA"
+
+            es_dama = any(w in bloque for w in ["DAMA", "MUJER", "BLUSA"])
+            gen = "MUJER" if es_dama else "HOMBRE"
+
+            if cod == "910" or "CAMISA" in bloque or "BLUSA" in bloque:
+                sku = f"CAM-{'M' if es_dama else 'H'}-{talla}"
+                prenda = "CAMISA OPERATIVA"
+                modalidad = "MAQUILA_CAMISA"
+            elif cod == "037" or "RIBETE" in bloque:
+                sku = f"PAN-{'M' if es_dama else 'H'}-{talla}"
+                prenda = "PANTALON OPERATIVO"
+                modalidad = "TERMINADO_RIBETE"
+            else:
+                sku = f"PAN-{'M' if es_dama else 'H'}-{talla}"
+                prenda = "PANTALON OPERATIVO"
+                modalidad = "MAQUILA_PANTALON"
+
+            key_it = (sku, modalidad)
+            if key_it not in acum_items:
+                acum_items[key_it] = {
+                    "sku": sku, "prenda": prenda, "genero": gen, "talla": talla,
+                    "cantidad": 0, "subtotal_sin_iva": 0.0, "costo_unitario": round(vr_unit), "modalidad": modalidad
+                }
+            acum_items[key_it]["cantidad"] += cant
+            acum_items[key_it]["subtotal_sin_iva"] += cant * vr_unit
+
+        by_sku = {}
+        for (sku, mod), it in acum_items.items():
+            if sku not in by_sku:
+                by_sku[sku] = {
+                    "sku": sku, "prenda": it["prenda"], "genero": it["genero"], "talla": it["talla"],
+                    "cantidad": 0, "subtotal_maq_o_comp": 0.0, "cant_maquila": 0, "modalidad": mod
+                }
+            by_sku[sku]["cantidad"] += it["cantidad"]
+            by_sku[sku]["subtotal_maq_o_comp"] += it["subtotal_sin_iva"]
+            if mod.startswith("MAQUILA"):
+                by_sku[sku]["cant_maquila"] += it["cantidad"]
+            else:
+                by_sku[sku]["modalidad"] = "MIXTO_MAQUILA_RIBETE" if by_sku[sku]["cant_maquila"] > 0 else mod
+
+        for sku, it in by_sku.items():
+            it["costo_unitario"] = round(it["subtotal_maq_o_comp"] / it["cantidad"])
+            res["items"].append(it)
+
+        res["subtotal_pdf"] = sum(x["subtotal_maq_o_comp"] for x in res["items"])
+        return res
+
+    # 4. EXTRACTOR GENÉRICO PARA OTROS PROVEEDORES (NIT / N° FACTURA / FECHA)
+    m_nit_g = re.search(r"NIT[:.\s]*([\d.,\-]+)", txt_up)
+    if m_nit_g:
+        res["nit"] = m_nit_g.group(1).strip()
+    m_fac_g = re.search(r"(?:FACTURA|N[°º]|NUMERO)[:.\s]*([A-Z0-9\-]{3,20})", txt_up)
+    if m_fac_g:
+        res["num_factura"] = m_fac_g.group(1).strip()
+    return res
+
+def _prorratear_tela_sobre_confeccion(items_conf, base_ox_sin_iva=0.0, base_mm_sin_iva=0.0, modo="tecnico_por_talla"):
+    """
+    Prorratea automáticamente la factura de tela (Bellatela, sin IVA) sobre las prendas
+    confeccionadas en maquila (Distridose) usando el consumo técnico por talla (BOM + 0,06 m protector).
+    """
+    bom_map = {x[0]: x for x in BOM_TELAS_CATALOGO}
+    peso_ox_tot = 0.0
+    peso_mm_tot = 0.0
+
+    for it in items_conf:
+        q_maq = int(it.get("cant_maquila", 0))
+        if q_maq <= 0:
+            it["_peso_ox"] = 0.0
+            it["_peso_mm"] = 0.0
+            continue
+        sku = it["sku"]
+        b_info = bom_map.get(sku)
+        if modo == "tecnico_por_talla" and b_info:
+            mts_u = float(b_info[3]) + (PROTECTOR_CAMISA_METROS if b_info[5] == "CAMISA" else 0.0)
+        else:
+            mts_u = 1.0
+
+        if sku.startswith("CAM-"):
+            it["_peso_ox"] = q_maq * mts_u
+            it["_peso_mm"] = 0.0
+            peso_ox_tot += it["_peso_ox"]
+        elif sku.startswith("PAN-"):
+            it["_peso_ox"] = 0.0
+            it["_peso_mm"] = q_maq * mts_u
+            peso_mm_tot += it["_peso_mm"]
+        else:
+            it["_peso_ox"] = 0.0
+            it["_peso_mm"] = 0.0
+
+    resultado = []
+    for it in items_conf:
+        nuevo = dict(it)
+        asig_tela = 0.0
+        if peso_ox_tot > 0 and it["_peso_ox"] > 0 and base_ox_sin_iva > 0:
+            asig_tela += base_ox_sin_iva * (it["_peso_ox"] / peso_ox_tot)
+        if peso_mm_tot > 0 and it["_peso_mm"] > 0 and base_mm_sin_iva > 0:
+            asig_tela += base_mm_sin_iva * (it["_peso_mm"] / peso_mm_tot)
+
+        tot_final_sku = float(it.get("subtotal_maq_o_comp", 0.0)) + asig_tela
+        cant_tot = max(1, int(it["cantidad"]))
+        nuevo["tela_asignada_sin_iva"] = round(asig_tela)
+        nuevo["costo_unitario"] = int(round(tot_final_sku / cant_tot))
+        resultado.append(nuevo)
+    return resultado
+
 def _limpiar_formulario_compra():
     old_n = st.session_state.get("com_form_nonce", 0)
     prefijos = (
@@ -4671,6 +5052,7 @@ def _limpiar_formulario_compra():
         if k.startswith(prefijos):
             del st.session_state[k]
     st.session_state.carrito_compra = []
+    st.session_state.ocr_ultimo_resumen = None
     st.session_state.com_form_nonce = old_n + 1
 
 def _limpiar_formulario_devolucion():
@@ -4692,8 +5074,8 @@ def _limpiar_formulario_devolucion():
 def render_tab_compras():
     st.subheader("🚚 Ingreso de Mercancía por Factura / Remisión de Proveedor")
     st.caption(
-        "Marca las tallas recibidas por artículo con casillas de verificación. Al registrar, el sistema suma existencias, "
-        "recalcula automáticamente el Costo Promedio Ponderado (CPP), cruza contra Requisiciones y respalda la factura en Google Drive."
+        "Adjunta la factura digital (.PDF) o foto (.JPG/.PNG) para extraer automáticamente proveedor, número de factura, tallas, cantidades "
+        "y prorratear tela + maquila en un clic — o marca manualmente las casillas."
     )
 
     cnonce = st.session_state.get("com_form_nonce", 0)
@@ -4702,6 +5084,176 @@ def render_tab_compras():
         st.success(st.session_state.ultimo_aviso_compra)
         st.session_state.ultimo_aviso_compra = None
 
+    # ==========================================================================
+    # MÓDULO INTELIGENTE: LECTURA AUTOMÁTICA DE FACTURAS Y PRORRATEO TELA+MAQUILA
+    # ==========================================================================
+    with st.container(border=True):
+        st.markdown("#### ⚡ Carga Inteligente de Factura(s) (Lectura Automática PDF / Foto + Prorrateo Tela & Maquila)")
+        st.caption(
+            "💡 **Tip para lotes de ropa:** Puedes seleccionar **ambos PDFs a la vez** (la factura de tela de **Bellatela** + la de confección de **Distridose**) "
+            "para que el sistema prorratee la tela por talla, sume la confección y deje todo marcado listo para guardar."
+        )
+
+        soportes_up = st.file_uploader(
+            "📎 Adjuntar Factura(s) en PDF o Foto (puedes subir 1 archivo o 2 si es Tela + Confección)",
+            type=["pdf", "jpg", "jpeg", "png"],
+            accept_multiple_files=True,
+            key=f"com_file_{cnonce}"
+        )
+
+        if soportes_up:
+            ac1, ac2, ac3 = st.columns([1.4, 1.3, 1.3])
+            modo_prorr_ui = ac2.selectbox(
+                "Prorrateo de tela (si aplica):",
+                ["Técnico por talla (BOM + protector)", "Uniforme por prenda"],
+                label_visibility="collapsed",
+                key=f"com_modo_prorr_{cnonce}"
+            )
+            tela_manual_ox = ac3.number_input(
+                "Tela Oxford adicional sin IVA ($) (opcional)",
+                min_value=0, value=0, step=10000,
+                help="Solo úsalo si no subes el PDF de Bellatela pero quieres sumar el costo de tela a la factura de Distridose.",
+                label_visibility="collapsed",
+                key=f"com_tel_man_{cnonce}"
+            )
+
+            if ac1.button("⚡ Leer Factura(s) y Auto-rellenar Todo", type="primary", use_container_width=True, key=f"btn_parse_fac_{cnonce}"):
+                with st.spinner("⏳ Leyendo documento(s), extrayendo tallas y calculando costos..."):
+                    parsed_docs = []
+                    metodos_usados = []
+                    for uf in soportes_up:
+                        txt_ext, met_ext = _extraer_texto_soporte_factura(uf)
+                        p_doc = _parsear_factura_sergem(txt_ext)
+                        p_doc["_filename"] = uf.name
+                        p_doc["_metodo"] = met_ext
+                        parsed_docs.append(p_doc)
+                        metodos_usados.append(f"{uf.name} ({met_ext})")
+
+                    # Separar facturas de tela (Bellatela) vs facturas de prendas/confección
+                    docs_tela = [d for d in parsed_docs if d.get("es_tela")]
+                    docs_prendas = [d for d in parsed_docs if not d.get("es_tela")]
+
+                    ox_base_auto = float(tela_manual_ox)
+                    mm_base_auto = 0.0
+                    facs_tela_nums = []
+                    for dt in docs_tela:
+                        if dt.get("num_factura"):
+                            facs_tela_nums.append(dt["num_factura"])
+                        for t_inf in dt.get("telas", []):
+                            if t_inf["tipo_tela"] == "OXFORD":
+                                ox_base_auto += float(t_inf["base_sin_iva"])
+                            elif t_inf["tipo_tela"] == "MINIMATT":
+                                mm_base_auto += float(t_inf["base_sin_iva"])
+
+                    items_finales = []
+                    for dp in docs_prendas:
+                        items_finales.extend(dp.get("items", []))
+
+                    # Aplicar prorrateo si hay tela + confección
+                    hubo_prorrateo = False
+                    if items_finales and (ox_base_auto > 0 or mm_base_auto > 0):
+                        modo_key = "tecnico_por_talla" if modo_prorr_ui.startswith("Técnico") else "uniforme_por_prenda"
+                        items_finales = _prorratear_tela_sobre_confeccion(items_finales, ox_base_auto, mm_base_auto, modo=modo_key)
+                        hubo_prorrateo = True
+
+                    # Determinar cabecera (Proveedor, NIT, Número de Factura, Fecha)
+                    prov_lista_disp = df_prv["RAZON_SOCIAL"].tolist() if (not df_prv.empty and "RAZON_SOCIAL" in df_prv.columns) else []
+
+                    if docs_tela and docs_prendas:
+                        prov_detectado = "BELLATELA S.A.S. + DISTRIDOSE S.A.S."
+                        nit_detectado = "800138082-1 / 900.606.587-8"
+                        nums_p = [d["num_factura"] for d in docs_prendas if d.get("num_factura")]
+                        fac_detectada = " + ".join(facs_tela_nums + nums_p)
+                        fec_detectada = docs_prendas[0].get("fecha") or docs_tela[0].get("fecha")
+                    elif docs_prendas:
+                        d0 = docs_prendas[0]
+                        prov_detectado = d0.get("proveedor", "")
+                        nit_detectado = d0.get("nit", "")
+                        fac_detectada = " + ".join([d["num_factura"] for d in docs_prendas if d.get("num_factura")])
+                        fec_detectada = d0.get("fecha", "")
+                    elif docs_tela:
+                        d0 = docs_tela[0]
+                        prov_detectado = d0.get("proveedor", "")
+                        nit_detectado = d0.get("nit", "")
+                        fac_detectada = " + ".join(facs_tela_nums)
+                        fec_detectada = d0.get("fecha", "")
+                    else:
+                        prov_detectado, nit_detectado, fac_detectada, fec_detectada = "", "", "", ""
+
+                    # Limpiar selección previa de checkboxes antes de marcar los nuevos
+                    for k in list(st.session_state.keys()):
+                        if k.startswith((f"cchk_{cnonce}_", f"cqty_{cnonce}_", f"ccst_{cnonce}_")):
+                            del st.session_state[k]
+
+                    if prov_detectado:
+                        if prov_detectado in prov_lista_disp:
+                            st.session_state[f"com_prov_{cnonce}"] = prov_detectado
+                            st.session_state[f"com_nit_sel_{cnonce}"] = nit_detectado
+                        else:
+                            st.session_state[f"com_prov_{cnonce}"] = "Otro (escribir abajo)"
+                            st.session_state[f"com_prov_otro_{cnonce}"] = prov_detectado
+                            st.session_state[f"com_nit_otro_{cnonce}"] = nit_detectado
+
+                    if fac_detectada:
+                        st.session_state[f"com_nfac_{cnonce}"] = fac_detectada
+
+                    if fec_detectada:
+                        dt_p = pd.to_datetime(fec_detectada, errors="coerce")
+                        if not pd.isna(dt_p):
+                            st.session_state[f"com_frec_{cnonce}"] = dt_p.date()
+
+                    # Marcar SKUs y llenar cantidades + costos unitarios en el formulario
+                    skus_validos = set(df_sku["SKU"].astype(str).tolist()) if not df_sku.empty else set()
+                    skus_marcados_ok = 0
+                    skus_no_hallados = []
+                    for it in items_finales:
+                        sk = str(it["sku"]).strip()
+                        if sk in skus_validos:
+                            st.session_state[f"cchk_{cnonce}_{sk}"] = True
+                            st.session_state[f"cqty_{cnonce}_{sk}"] = int(it["cantidad"])
+                            st.session_state[f"ccst_{cnonce}_{sk}"] = int(it["costo_unitario"])
+                            skus_marcados_ok += 1
+                        else:
+                            skus_no_hallados.append(f"{sk} ({it['cantidad']}x)")
+
+                    nota_auto = f"Auto-leído ({', '.join(metodos_usados)})"
+                    if hubo_prorrateo:
+                        nota_auto += f" | Tela prorrateada: Oxford {fmt_cop(ox_base_auto)}, Minimatt {fmt_cop(mm_base_auto)}"
+                    st.session_state[f"com_obs_{cnonce}"] = nota_auto
+
+                    st.session_state.ocr_ultimo_resumen = {
+                        "ok": skus_marcados_ok,
+                        "total_und": sum(int(x["cantidad"]) for x in items_finales),
+                        "solo_tela": (len(docs_tela) > 0 and len(docs_prendas) == 0),
+                        "ox_base": ox_base_auto,
+                        "mm_base": mm_base_auto,
+                        "prorrateado": hubo_prorrateo,
+                        "metodos": metodos_usados,
+                        "no_hallados": skus_no_hallados
+                    }
+                    st.rerun()
+
+        res_ocr = st.session_state.get("ocr_ultimo_resumen")
+        if res_ocr:
+            if res_ocr.get("solo_tela"):
+                st.warning(
+                    f"🧵 Se detectó únicamente la factura de tela (**Bellatela**: Oxford `{fmt_cop(res_ocr['ox_base'])}` + Minimatt `{fmt_cop(res_ocr['mm_base'])}` sin IVA). "
+                    "Como la tela aún no ingresa como prenda terminada a bodega, adjunta también la factura de confección de **Distridose** para prorratear el costo sobre las prendas."
+                )
+            elif res_ocr.get("ok", 0) > 0:
+                msg_pr = " con **prorrateo automático de Tela + Confección** aplicado" if res_ocr.get("prorrateado") else ""
+                st.success(
+                    f"✅ **¡Listo!** Se marcaron automáticamente **{res_ocr['ok']} SKUs ({res_ocr['total_und']:,} unidades)**{msg_pr}. "
+                    "Verifica el resumen abajo y presiona **💾 Registrar Ingreso y Actualizar Costos CPP**."
+                )
+                if res_ocr.get("no_hallados"):
+                    st.info("ℹ️ Tallas detectadas que no existen en `Maestra_SKU`: " + ", ".join(res_ocr["no_hallados"]))
+            else:
+                st.warning("⚠️ No se detectaron líneas de prendas reconocibles en el archivo. Revisa la calidad de la foto o marca los artículos manualmente abajo.")
+
+    # ==========================================================================
+    # FORMULARIO DE REVISIÓN Y REGISTRO EN BASE DE DATOS
+    # ==========================================================================
     col_c1, col_c2 = st.columns([1.1, 1.5], gap="large")
     with col_c1:
         st.markdown("#### 1️⃣ Datos de la Factura / Remisión")
@@ -4731,11 +5283,10 @@ def render_tab_compras():
         req_asoc = d4.selectbox("Asociar a Requisición (opcional)", reqs_ab, key=f"com_req_asoc_{cnonce}")
 
         iva_pct = st.selectbox("IVA aplicado a la factura", [19, 0, 5], format_func=lambda x: f"{x}% IVA", key=f"com_iva_{cnonce}")
-        soporte_up = st.file_uploader("📎 Adjuntar PDF o Foto de Factura/Remisión (se guarda en Drive)", type=["pdf", "jpg", "jpeg", "png"], key=f"com_file_{cnonce}")
         obs_com = st.text_input("Observaciones de recepción", placeholder="Ej: Llegó pedido parcial, faltan botas talla 40...", key=f"com_obs_{cnonce}")
 
     with col_c2:
-        st.markdown("#### 2️⃣ Seleccionar Prendas Recibidas por Artículo (Checkboxes)")
+        st.markdown("#### 2️⃣ Prendas Recibidas por Artículo (Auto-marcadas o Manual)")
 
         fc1, fc2 = st.columns([1.8, 1.2])
         filtro_gen_com = fc1.radio(
@@ -4766,7 +5317,6 @@ def render_tab_compras():
             badge_g = f" — ✅ {marcados_g} talla(s) a ingresar" if marcados_g > 0 else f" (Stock actual: {tot_stk_g})"
 
             with st.expander(f"{g_icono} **{g_nombre}**{badge_g}", expanded=(marcados_g > 0)):
-                # Atajo opcional: aplicar el mismo costo unitario a todas las tallas marcadas de este artículo
                 if marcados_g >= 2:
                     u1, u2 = st.columns([1.5, 1.1])
                     costo_unif = u1.number_input(
@@ -4790,7 +5340,6 @@ def render_tab_compras():
                     sku_i = rt["SKU"]
                     talla_i = str(rt["TALLA"])
                     stk_n = int(rt["STOCK_NUEVO"])
-                    rop_i = int(rt["PUNTO_REORDEN"])
                     sug_i = int(rt["SUGERIDO_PEDIR"])
                     ult_c = float(rt["ULTIMO_COSTO"] if rt["ULTIMO_COSTO"] > 0 else rt["COSTO_PROMEDIO"])
 
@@ -4833,7 +5382,7 @@ def render_tab_compras():
             st.warning("⚠️ **Alerta de sobrecosto (>10%):** " + " | ".join(alertas_sobrecosto))
 
         if not items_compra_live:
-            st.info("Despliega cualquier artículo arriba (ej. Camisa, Pantalón, Botas) y marca las tallas que llegaron en la factura.")
+            st.info("Adjunta la factura arriba y pulsa **⚡ Leer Factura(s)**, o despliega cualquier artículo y marca las tallas manualmente.")
         else:
             sub_tot = 0.0
             und_tot = 0
@@ -4874,11 +5423,22 @@ def render_tab_compras():
                             "observaciones": obs_com.strip(),
                             "items": items_compra_live
                         }
-                        if soporte_up is not None:
-                            b64_s, mime_s, fname_s = preparar_archivo_soporte(soporte_up)
-                            payload["archivo_base64"] = b64_s
-                            payload["archivo_mime"] = mime_s
-                            payload["archivo_nombre"] = fname_s
+                        # Respaldar 1 archivo directo o empaquetar en .ZIP si se subieron 2 facturas (ej. Bellatela + Distridose)
+                        if soportes_up:
+                            if len(soportes_up) == 1:
+                                b64_s, mime_s, fname_s = preparar_archivo_soporte(soportes_up[0])
+                                payload["archivo_base64"] = b64_s
+                                payload["archivo_mime"] = mime_s
+                                payload["archivo_nombre"] = fname_s
+                            else:
+                                zip_buf = io.BytesIO()
+                                with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                                    for uf in soportes_up:
+                                        zf.writestr(uf.name, uf.getvalue())
+                                fac_slug = re.sub(r"[^A-Z0-9]+", "_", num_fac).strip("_") or "LOTE"
+                                payload["archivo_base64"] = base64.b64encode(zip_buf.getvalue()).decode("utf-8")
+                                payload["archivo_mime"] = "application/zip"
+                                payload["archivo_nombre"] = f"SOPORTES_{fac_slug}.zip"
 
                         res = enviar_post_inv(payload, "⏳ Registrando ingreso, recalculando CPP y subiendo soporte...")
                         _limpiar_formulario_compra()
