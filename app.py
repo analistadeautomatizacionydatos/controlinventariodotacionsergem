@@ -1582,7 +1582,110 @@ def generar_pdf_paz_y_salvo(dev_data):
     doc.build(story)
     return buf.getvalue()
 
-def generar_informe_gerencial_excel(df_sku, df_kar, usuario_nombre):
+def _construir_resumen_costos_prendas(df_sku, iva_pct=19.0):
+    """
+    Agrupa los SKUs costeados (COSTO_PROMEDIO > 0) por Prenda/Línea y calcula
+    Costo Promedio Sin IVA, Costo Con IVA, Último Costo, Lead Time, Existencias y Costo de Kits.
+    """
+    if df_sku.empty:
+        return pd.DataFrame(), []
+
+    df_c = df_sku[df_sku["COSTO_PROMEDIO"] > 0].copy()
+    if df_c.empty:
+        return pd.DataFrame(), []
+
+    mult_iva = 1.0 + (float(iva_pct) / 100.0)
+    df_c["LINEA_COSTO"] = df_c.apply(
+        lambda r: f"{r['PRENDA']}" if str(r["GENERO"]).upper() == "UNISEX" else f"{r['PRENDA']} ({r['GENERO']})",
+        axis=1
+    )
+
+    grp = (
+        df_c.groupby(["CATEGORIA", "LINEA_COSTO", "UNIDAD"], as_index=False)
+        .agg(
+            COSTO_SIN_IVA=("COSTO_PROMEDIO", "mean"),
+            ULTIMO_SIN_IVA=("ULTIMO_COSTO", "mean"),
+            LEAD_TIME=("LEAD_TIME_DIAS", "max"),
+            STOCK_NUEVO=("STOCK_NUEVO", "sum"),
+            VALOR_STOCK=("VALOR_STOCK_NUEVO", "sum"),
+            PROVEEDOR=("PROVEEDOR_HABITUAL", "first")
+        )
+    )
+    grp["COSTO_SIN_IVA"] = grp["COSTO_SIN_IVA"].round(0).astype(int)
+    grp["ULTIMO_SIN_IVA"] = grp["ULTIMO_SIN_IVA"].round(0).astype(int)
+    grp["COSTO_CON_IVA"] = (grp["COSTO_SIN_IVA"] * mult_iva).round(0).astype(int)
+    grp["LEAD_TIME"] = grp["LEAD_TIME"].astype(int)
+    grp["STOCK_NUEVO"] = grp["STOCK_NUEVO"].astype(int)
+    grp = grp.sort_values(by=["CATEGORIA", "LINEA_COSTO"]).reset_index(drop=True)
+
+    # Calcular Kits Operativos (2 Camisas + 2 Pantalones + 1 Par de Botas)
+    def _precio_linea(patron_sku):
+        sub = df_c[df_c["SKU"].astype(str).str.startswith(patron_sku)]
+        return float(sub["COSTO_PROMEDIO"].mean()) if not sub.empty else 0.0
+
+    c_cam = _precio_linea("CAM-H-")
+    c_pan = _precio_linea("PAN-H-")
+    c_bbj = _precio_linea("BCB-U-")
+    c_bal = _precio_linea("BOT-H-")
+
+    kits = []
+    if c_cam > 0 and c_pan > 0 and c_bbj > 0:
+        kb = round(2 * c_cam + 2 * c_pan + c_bbj)
+        kits.append({
+            "kit": "Kit Operativo Estándar (2 Camisas + 2 Pantalones + 1 Bota Caña Baja)",
+            "sin_iva": int(kb),
+            "con_iva": int(round(kb * mult_iva))
+        })
+    if c_cam > 0 and c_pan > 0 and c_bal > 0:
+        ka = round(2 * c_cam + 2 * c_pan + c_bal)
+        kits.append({
+            "kit": 'Kit Operativo Bota Alta (2 Camisas + 2 Pantalones + 1 Bota Alta 8")',
+            "sin_iva": int(ka),
+            "con_iva": int(round(ka * mult_iva))
+        })
+
+    return grp, kits
+
+def generar_texto_costos_whatsapp(df_sku, iva_pct=19.0):
+    """Genera un resumen ejecutivo en texto limpio listo para copiar y enviar por WhatsApp."""
+    grp, kits = _construir_resumen_costos_prendas(df_sku, iva_pct=iva_pct)
+    if grp.empty:
+        return "Aún no hay prendas costeadas en el inventario."
+
+    # Consolidar por nombre de prenda sin duplicar Hombre/Mujer cuando tienen el mismo costo
+    df_c = df_sku[df_sku["COSTO_PROMEDIO"] > 0].copy()
+    mult_iva = 1.0 + (float(iva_pct) / 100.0)
+    res_p = (
+        df_c.groupby("PRENDA", as_index=False)
+        .agg(
+            SIN_IVA=("COSTO_PROMEDIO", "mean"),
+            LT=("LEAD_TIME_DIAS", "max")
+        )
+        .sort_values(by="SIN_IVA")
+    )
+
+    lineas = [
+        f"*COSTOS UNITARIOS DOTACIÓN OPERATIVA — SERGEM S.A.S.*",
+        f"_(Corte: {date.today().strftime('%d/%m/%Y')} · Valores en COP)_",
+        ""
+    ]
+    for _, r in res_p.iterrows():
+        s_iva = int(round(r["SIN_IVA"]))
+        c_iva = int(round(s_iva * mult_iva))
+        lineas.append(f"• *{r['PRENDA'].title()}:* {fmt_cop(s_iva)} sin IVA | {fmt_cop(c_iva)} con IVA {int(iva_pct)}% _(Entrega prov.: {int(r['LT'])} días)_")
+
+    if kits:
+        lineas.append("")
+        lineas.append("*COSTO KIT COMPLETO POR COLABORADOR:*")
+        for k in kits:
+            lineas.append(f"• {k['kit']}: *{fmt_cop(k['sin_iva'])}* sin IVA | *{fmt_cop(k['con_iva'])}* con IVA")
+
+    val_tot = float(df_sku["VALOR_STOCK_NUEVO"].sum())
+    lineas.append("")
+    lineas.append(f"*Valorización inventario actual en bodega:* {fmt_cop(val_tot)} sin IVA ({fmt_cop(val_tot * mult_iva)} con IVA).")
+    return "\n".join(lineas)
+
+def generar_informe_gerencial_excel(df_sku, df_kar, usuario_nombre, iva_pct=19.0):
     wb = openpyxl.Workbook()
     fill_dark = PatternFill("solid", fgColor="1E293B")
     fill_red = PatternFill("solid", fgColor="D90429")
@@ -1616,7 +1719,7 @@ def generar_informe_gerencial_excel(df_sku, df_kar, usuario_nombre):
     criticos = int(len(df_sku[df_sku["ORDEN_SEM"] <= 2])) if not df_sku.empty else 0
 
     kpis = [
-        ("Valorización Stock Nuevo", val_total, "$#,##0"),
+        ("Valorización Stock Nuevo (Sin IVA)", val_total, "$#,##0"),
         ("Unidades Nuevas", stk_nuevo, "#,##0"),
         ("Unidades Recuperadas", stk_recup, "#,##0"),
         ("En Cuarentena", stk_cuar, "#,##0"),
@@ -1675,7 +1778,74 @@ def generar_informe_gerencial_excel(df_sku, df_kar, usuario_nombre):
     for ci, w in enumerate([28, 12, 16, 18, 15, 16, 22], start=1):
         ws1.column_dimensions[get_column_letter(ci)].width = w
 
-    # Hoja 2: Inventario Detallado
+    # Hoja 2: Costos Unitarios y Kits de Dotación (para Gerencia / Doña Yesenia)
+    ws_cos = wb.create_sheet("Costos_Unitarios_y_Kits")
+    ws_cos.merge_cells("A1:H1")
+    ws_cos["A1"] = "CUADRO DE COSTOS UNITARIOS DE DOTACIÓN Y KITS POR COLABORADOR"
+    ws_cos["A1"].font = font_title
+    ws_cos["A1"].fill = fill_dark
+    ws_cos["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_cos.row_dimensions[1].height = 26
+
+    grp_cos, kits_cos = _construir_resumen_costos_prendas(df_sku, iva_pct=iva_pct)
+    hdr_cos = ["Categoría", "Prenda / Artículo", "Und", "Costo Unit. Sin IVA", f"Costo Unit. Con IVA ({int(iva_pct)}%)", "Último Costo Sin IVA", "Lead Time (días)", "Proveedor Habitual"]
+    for ci, h in enumerate(hdr_cos, start=1):
+        c = ws_cos.cell(row=3, column=ci, value=h)
+        c.font = font_th
+        c.fill = fill_dark
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_all
+    ws_cos.row_dimensions[3].height = 24
+
+    r_c = 4
+    if not grp_cos.empty:
+        for _, rc in grp_cos.iterrows():
+            vals_c = [
+                rc["CATEGORIA"], rc["LINEA_COSTO"], rc["UNIDAD"],
+                int(rc["COSTO_SIN_IVA"]), int(rc["COSTO_CON_IVA"]), int(rc["ULTIMO_SIN_IVA"]),
+                int(rc["LEAD_TIME"]), str(rc["PROVEEDOR"])
+            ]
+            for ci, v in enumerate(vals_c, start=1):
+                cell = ws_cos.cell(row=r_c, column=ci, value=v)
+                cell.font = font_bold if ci in (4, 5) else font_norm
+                cell.border = border_all
+                if ci in (4, 5, 6):
+                    cell.number_format = "$#,##0"
+                    cell.alignment = Alignment(horizontal="right")
+                elif ci in (3, 7):
+                    cell.alignment = Alignment(horizontal="center")
+            r_c += 1
+
+    if kits_cos:
+        r_c += 1
+        ws_cos.cell(row=r_c, column=1, value="COSTO KIT COMPLETO POR COLABORADOR").font = font_bold
+        r_c += 1
+        ws_cos.merge_cells(start_row=r_c, start_column=1, end_row=r_c, end_column=3)
+        ws_cos.cell(row=r_c, column=1, value="Composición del Kit").font = font_th
+        ws_cos.cell(row=r_c, column=4, value="Costo Kit Sin IVA").font = font_th
+        ws_cos.cell(row=r_c, column=5, value=f"Costo Kit Con IVA ({int(iva_pct)}%)").font = font_th
+        for ci in range(1, 6):
+            ws_cos.cell(row=r_c, column=ci).fill = fill_red
+            ws_cos.cell(row=r_c, column=ci).border = border_all
+            ws_cos.cell(row=r_c, column=ci).alignment = Alignment(horizontal="center")
+        r_c += 1
+        for k in kits_cos:
+            ws_cos.merge_cells(start_row=r_c, start_column=1, end_row=r_c, end_column=3)
+            ws_cos.cell(row=r_c, column=1, value=k["kit"]).font = font_bold
+            ws_cos.cell(row=r_c, column=4, value=k["sin_iva"]).number_format = "$#,##0"
+            ws_cos.cell(row=r_c, column=5, value=k["con_iva"]).number_format = "$#,##0"
+            for ci in range(1, 6):
+                ws_cos.cell(row=r_c, column=ci).border = border_all
+                ws_cos.cell(row=r_c, column=ci).fill = fill_sub
+                if ci in (4, 5):
+                    ws_cos.cell(row=r_c, column=ci).font = font_bold
+                    ws_cos.cell(row=r_c, column=ci).alignment = Alignment(horizontal="right")
+            r_c += 1
+
+    for ci, w in enumerate([24, 30, 8, 19, 21, 19, 15, 34], start=1):
+        ws_cos.column_dimensions[get_column_letter(ci)].width = w
+
+    # Hoja 3: Inventario Detallado
     ws2 = wb.create_sheet("Inventario_SKU")
     cols_inv = [
         "ESTADO_STOCK", "SKU", "CATEGORIA", "PRENDA", "GENERO", "TALLA",
@@ -1701,7 +1871,7 @@ def generar_informe_gerencial_excel(df_sku, df_kar, usuario_nombre):
     for ci in range(1, len(cols_inv) + 1):
         ws2.column_dimensions[get_column_letter(ci)].width = 18
 
-    # Hoja 3: Alertas de Reorden
+    # Hoja 4: Alertas de Reorden
     ws3 = wb.create_sheet("Alertas_Reorden")
     df_al = df_sku[df_sku["SUGERIDO_PEDIR"] > 0].copy() if not df_sku.empty else pd.DataFrame()
     cols_al = ["ESTADO_STOCK", "SKU", "PRENDA", "GENERO", "TALLA", "STOCK_NUEVO", "PUNTO_REORDEN", "STOCK_MAXIMO", "SUGERIDO_PEDIR", "ULTIMO_COSTO"]
@@ -1723,7 +1893,7 @@ def generar_informe_gerencial_excel(df_sku, df_kar, usuario_nombre):
     wb.save(buf)
     return buf.getvalue()
 
-def generar_informe_gerencial_pdf(df_sku, usuario_nombre):
+def generar_informe_gerencial_pdf(df_sku, usuario_nombre, iva_pct=19.0):
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=landscape(letter), leftMargin=0.45*inch, rightMargin=0.45*inch, topMargin=0.45*inch, bottomMargin=0.45*inch)
     styles = getSampleStyleSheet()
@@ -1734,7 +1904,7 @@ def generar_informe_gerencial_pdf(df_sku, usuario_nombre):
     st_cell = ParagraphStyle("GC", parent=styles["Normal"], fontName="Helvetica", fontSize=7.5, leading=9.5)
     st_bold = ParagraphStyle("GB", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.5, leading=9.5)
     st_th = ParagraphStyle("GTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.8, textColor=colors.white)
-    st_sec = ParagraphStyle("GSec", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10, spaceBefore=8, spaceAfter=4)
+    st_sec = ParagraphStyle("GSec", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, spaceBefore=8, spaceAfter=4)
 
     val_tot = float(df_sku["VALOR_STOCK_NUEVO"].sum()) if not df_sku.empty else 0
     stk_n = int(df_sku["STOCK_NUEVO"].sum()) if not df_sku.empty else 0
@@ -1743,15 +1913,15 @@ def generar_informe_gerencial_pdf(df_sku, usuario_nombre):
 
     story = [
         _pdf_header_sergem(
-            "INFORME EJECUTIVO DE INVENTARIO Y REORDEN DE DOTACIÓN",
+            "INFORME EJECUTIVO DE COSTOS UNITARIOS, VALORIZACIÓN Y REORDEN DE DOTACIÓN",
             f"SERGEM MENSAJERÍA S.A.S. | Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Por: {usuario_nombre}",
             10.1
         ),
-        Spacer(1, 10)
+        Spacer(1, 8)
     ]
 
     kpi_tbl = Table([[
-        Paragraph(f"<b>VALORIZACIÓN NUEVO</b><br/>{fmt_cop(val_tot)}", st_bold),
+        Paragraph(f"<b>VALORIZACIÓN NUEVO (SIN IVA)</b><br/>{fmt_cop(val_tot)}", st_bold),
         Paragraph(f"<b>UNIDADES NUEVAS</b><br/>{stk_n:,}", st_bold),
         Paragraph(f"<b>UNIDADES RECUPERADAS</b><br/>{stk_r:,}", st_bold),
         Paragraph(f"<b>SKUs EN ALERTA ROP</b><br/>{al_cnt}", st_bold),
@@ -1761,13 +1931,60 @@ def generar_informe_gerencial_pdf(df_sku, usuario_nombre):
         ("INNERGRID", (0, 0), (-1, -1), 0.5, c_border),
         ("BACKGROUND", (0, 0), (-1, -1), c_zebra),
         ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-        ("PADDING", (0, 0), (-1, -1), 8),
+        ("PADDING", (0, 0), (-1, -1), 6),
     ]))
     story.append(kpi_tbl)
     story.append(Spacer(1, 8))
 
-    # Alertas ROP
-    story.append(Paragraph("SKUs EN ALERTA DE REORDEN / AGOTADOS (ACCIÓN DE COMPRA)", st_sec))
+    # 1. CUADRO DE COSTOS UNITARIOS POR PRENDA Y KIT DE DOTACIÓN (Para Gerencia / Doña Yesenia)
+    grp_cos, kits_cos = _construir_resumen_costos_prendas(df_sku, iva_pct=iva_pct)
+    if not grp_cos.empty:
+        story.append(Paragraph("1. COSTOS UNITARIOS POR PRENDA Y KIT COMPLETO DE DOTACIÓN OPERATIVA", st_sec))
+        rows_c = [[Paragraph(h, st_th) for h in ["Categoría", "Prenda / Línea", "Und", "Costo Unit. Sin IVA", f"Costo Unit. Con IVA ({int(iva_pct)}%)", "Lead Time", "Stock Actual", "Proveedor Habitual"]]]
+        for _, rc in grp_cos.iterrows():
+            rows_c.append([
+                Paragraph(limpiar_texto_pdf(rc["CATEGORIA"]), st_cell),
+                Paragraph(limpiar_texto_pdf(rc["LINEA_COSTO"]), st_bold),
+                Paragraph(limpiar_texto_pdf(rc["UNIDAD"]), st_cell),
+                Paragraph(f"<b>{fmt_cop(rc['COSTO_SIN_IVA'])}</b>", st_bold),
+                Paragraph(f"<b>{fmt_cop(rc['COSTO_CON_IVA'])}</b>", st_bold),
+                Paragraph(f"{int(rc['LEAD_TIME'])} días", st_cell),
+                Paragraph(f"{int(rc['STOCK_NUEVO']):,}", st_cell),
+                Paragraph(limpiar_texto_pdf(rc["PROVEEDOR"]), st_cell),
+            ])
+        t_cos = Table(rows_c, colWidths=[1.35*inch, 1.85*inch, 0.45*inch, 1.15*inch, 1.25*inch, 0.70*inch, 0.75*inch, 2.60*inch], repeatRows=1)
+        t_cos.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), c_slate),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, c_zebra]),
+            ("GRID", (0, 0), (-1, -1), 0.35, c_border),
+            ("ALIGN", (2, 0), (6, -1), "CENTER"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("PADDING", (0, 0), (-1, -1), 4),
+        ]))
+        story.append(t_cos)
+        story.append(Spacer(1, 6))
+
+        if kits_cos:
+            rows_k = [[Paragraph(h, st_th) for h in ["Costo de Kit Completo por Colaborador", "Valor Kit Sin IVA", f"Valor Kit Con IVA ({int(iva_pct)}%)"]]]
+            for k in kits_cos:
+                rows_k.append([
+                    Paragraph(limpiar_texto_pdf(k["kit"]), st_bold),
+                    Paragraph(f"<b>{fmt_cop(k['sin_iva'])}</b>", st_bold),
+                    Paragraph(f"<b>{fmt_cop(k['con_iva'])}</b>", st_bold),
+                ])
+            t_k = Table(rows_k, colWidths=[6.60*inch, 1.75*inch, 1.75*inch])
+            t_k.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), c_slate),
+                ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#FFF1F2")),
+                ("GRID", (0, 0), (-1, -1), 0.4, c_border),
+                ("ALIGN", (1, 0), (-1, -1), "CENTER"),
+                ("PADDING", (0, 0), (-1, -1), 4.5),
+            ]))
+            story.append(t_k)
+            story.append(Spacer(1, 8))
+
+    # 2. Alertas ROP
+    story.append(Paragraph("2. SKUs EN ALERTA DE REORDEN / AGOTADOS (ACCIÓN DE COMPRA)", st_sec))
     df_al = df_sku[df_sku["ORDEN_SEM"] <= 2].sort_values(by=["ORDEN_SEM", "SUGERIDO_PEDIR"], ascending=[True, False])
     rows_al = [[Paragraph(h, st_th) for h in ["Estado", "SKU", "Prenda", "Género", "Talla", "Stock Nuevo", "Recup.", "Dem./Mes", "ROP", "Sugerido Pedir", "Inversión Est."]]]
     for _, r in df_al.iterrows():
@@ -2075,13 +2292,14 @@ def render_tab_tablero():
         }
     )
 
-    # Exportación gerencial
+    # Exportación gerencial (Excel + PDF ahora incluyen Cuadro de Costos Unitarios y Kits)
+    iva_def = float(PARAMS.get("IVA_DEFECTO_PCT", 19) or 19)
     ce1, ce2 = st.columns(2)
     with ce1:
         if OPENPYXL_OK:
-            xlsx_data = generar_informe_gerencial_excel(df_sku, df_kar, user["nombre"])
+            xlsx_data = generar_informe_gerencial_excel(df_sku, df_kar, user["nombre"], iva_pct=iva_def)
             st.download_button(
-                "📗 Exportar Informe Gerencial a Excel (.XLSX)",
+                "📗 Exportar Informe Gerencial + Costos a Excel (.XLSX)",
                 data=xlsx_data,
                 file_name=f"INVENTARIO_DOTACION_SERGEM_{date.today().strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2090,14 +2308,43 @@ def render_tab_tablero():
             )
     with ce2:
         if REPORTLAB_OK:
-            pdf_data = generar_informe_gerencial_pdf(df_sku, user["nombre"])
+            pdf_data = generar_informe_gerencial_pdf(df_sku, user["nombre"], iva_pct=iva_def)
             st.download_button(
-                "📕 Exportar Reporte de Alertas y Valorización (.PDF)",
+                "📕 Exportar Reporte de Costos, Alertas y Valorización (.PDF)",
                 data=pdf_data,
-                file_name=f"REPORTE_GERENCIAL_DOTACION_{date.today().strftime('%Y%m%d')}.pdf",
+                file_name=f"REPORTE_COSTOS_Y_ALERTAS_SERGEM_{date.today().strftime('%Y%m%d')}.pdf",
                 mime="application/pdf",
                 use_container_width=True
             )
+
+    # Cuadro ejecutivo en vivo de Costos Unitarios por Prenda + Resumen listo para WhatsApp
+    with st.expander("💰 Cuadro de Costos Unitarios por Prenda y Kit (Listo para Gerencia / WhatsApp)", expanded=False):
+        grp_cos_ui, kits_cos_ui = _construir_resumen_costos_prendas(df_sku, iva_pct=iva_def)
+        if grp_cos_ui.empty:
+            st.info("Aún no hay prendas con costo cargado.")
+        else:
+            st.dataframe(
+                grp_cos_ui[["CATEGORIA", "LINEA_COSTO", "UNIDAD", "COSTO_SIN_IVA", "COSTO_CON_IVA", "LEAD_TIME", "STOCK_NUEVO", "PROVEEDOR"]],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "CATEGORIA": "Categoría",
+                    "LINEA_COSTO": "Prenda / Artículo",
+                    "UNIDAD": "Und",
+                    "COSTO_SIN_IVA": st.column_config.NumberColumn("Costo Unit. Sin IVA", format="$%d"),
+                    "COSTO_CON_IVA": st.column_config.NumberColumn(f"Costo Unit. Con IVA ({int(iva_def)}%)", format="$%d"),
+                    "LEAD_TIME": st.column_config.NumberColumn("Entrega (días)"),
+                    "STOCK_NUEVO": st.column_config.NumberColumn("Stock Nuevo"),
+                    "PROVEEDOR": "Proveedor"
+                }
+            )
+            if kits_cos_ui:
+                st.markdown("**📦 Costo Kit Completo por Colaborador:**")
+                for k in kits_cos_ui:
+                    st.markdown(f"- **{k['kit']}:** `{fmt_cop(k['sin_iva'])}` sin IVA &nbsp;|&nbsp; **`{fmt_cop(k['con_iva'])}`** con IVA ({int(iva_def)}%)")
+
+            st.caption("📋 Copia este resumen en 1 clic (ícono superior derecho del recuadro) para enviarlo por WhatsApp:")
+            st.code(generar_texto_costos_whatsapp(df_sku, iva_pct=iva_def), language="markdown")
 
     st.divider()
     g1, g2 = st.columns(2, gap="large")
