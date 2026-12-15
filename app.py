@@ -3505,7 +3505,9 @@ defaults_ss = {
     "bel_stage2_nonce": 0,
     "ultimo_aviso_tela_s2": None,
     "cf_form_nonce": 0,
-    "ultimo_aviso_cf": None
+    "ultimo_aviso_cf": None,
+    "cf_borrador_guardado": None,
+    "cf_confirmar_envio": False
 }
 for k, v in defaults_ss.items():
     if k not in st.session_state:
@@ -5082,6 +5084,42 @@ def _limpiar_formulario_compra():
     st.session_state.carrito_compra = []
     st.session_state.ocr_ultimo_resumen = None
     st.session_state.com_form_nonce = old_n + 1
+
+def _guardar_borrador_conteo_respaldo(datos_borrador):
+    """Guarda el borrador del conteo fisico en session_state y query_params."""
+    st.session_state.cf_borrador_guardado = datos_borrador
+    try:
+        raw_j = json.dumps(datos_borrador, ensure_ascii=False).encode("utf-8")
+        b64_d = base64.urlsafe_b64encode(raw_j).decode("ascii")
+        if len(b64_d) < 3500:
+            st.query_params["cf_draft"] = b64_d
+    except Exception:
+        pass
+
+def _cargar_borrador_conteo_respaldo():
+    """Recupera borrador del conteo desde session_state o query_params."""
+    if st.session_state.get("cf_borrador_guardado"):
+        return st.session_state.cf_borrador_guardado
+    try:
+        b64_d = st.query_params.get("cf_draft", "")
+        if b64_d:
+            raw_j = base64.urlsafe_b64decode(str(b64_d).encode("ascii")).decode("utf-8")
+            obj = json.loads(raw_j)
+            if isinstance(obj, dict):
+                st.session_state.cf_borrador_guardado = obj
+                return obj
+    except Exception:
+        pass
+    return None
+
+def _limpiar_borrador_conteo():
+    st.session_state.cf_borrador_guardado = None
+    st.session_state.cf_confirmar_envio = False
+    try:
+        if "cf_draft" in st.query_params:
+            del st.query_params["cf_draft"]
+    except Exception:
+        pass
 
 def _limpiar_formulario_devolucion():
     old_n = st.session_state.get("dev_form_nonce", 0)
@@ -6807,22 +6845,29 @@ def render_tab_kardex_catalogo():
         if "conteo" not in permisos:
             st.info("No tienes permisos para registrar o revisar conteos físicos.")
         else:
-            st.markdown("#### 📋 Toma de Inventario Físico (Selección por Artículo y Talla)")
+            st.markdown("#### 📋 Toma de Inventario Físico (Ingreso Directo por Talla)")
             st.caption(
-                "Selecciona las tallas contadas en los desplegables e ingresa la cantidad física real. "
-                "El ajuste quedará **PENDIENTE DE APROBACIÓN** para los roles **Administrador** y **Gerencia** (ningún usuario aprueba su propio conteo)."
+                "Abre el artículo y digita directamente en cada cajita de talla la cantidad física contada (ideal para celular). "
+                "El ajuste quedará **PENDIENTE DE APROBACIÓN** para los roles **Administrador** y **Gerencia** (nadie aprueba su propio conteo)."
             )
 
             cf_nonce = st.session_state.get("cf_form_nonce", 0)
             es_aprobador_cf = ("aprobar_req" in permisos)
 
+            borrador_rec = _cargar_borrador_conteo_respaldo()
+            if borrador_rec and not st.session_state.get(f"_cf_init_{cf_nonce}"):
+                if borrador_rec.get("condicion") in ("NUEVO", "RECUPERADO"):
+                    st.session_state[f"cf_cond_{cf_nonce}"] = borrador_rec["condicion"]
+                if borrador_rec.get("obs"):
+                    st.session_state[f"cf_obs_{cf_nonce}"] = borrador_rec["obs"]
+                for sk_b, val_b in (borrador_rec.get("cantidades") or {}).items():
+                    st.session_state[f"cf_num_{cf_nonce}_{sk_b}"] = int(val_b)
+                st.session_state[f"_cf_init_{cf_nonce}"] = True
+
             if st.session_state.get("ultimo_aviso_cf"):
                 st.success(st.session_state.ultimo_aviso_cf)
                 st.session_state.ultimo_aviso_cf = None
 
-            # ==================================================================
-            # BLOQUE A: BANDEJA DE APROBACIÓN PARA ADMINISTRADOR / GERENCIA
-            # ==================================================================
             pendientes_cf = []
             if es_aprobador_cf and PARAMS:
                 for pk, pv in PARAMS.items():
@@ -6926,9 +6971,6 @@ def render_tab_kardex_catalogo():
 
             st.divider()
 
-            # ==================================================================
-            # BLOQUE B: REGISTRO DE TOMA FÍSICA POR DESPLEGABLES Y CHECKBOXES
-            # ==================================================================
             cf_h1, cf_h2, cf_h3 = st.columns([1.8, 1.0, 1.2])
             filtro_gen_cf = cf_h1.radio(
                 "Filtrar artículos:",
@@ -6938,79 +6980,100 @@ def render_tab_kardex_catalogo():
                 key="cf_filt_gen"
             )
             cond_cf = cf_h2.selectbox("Condición", ["NUEVO", "RECUPERADO"], key=f"cf_cond_{cf_nonce}")
-            solo_diff_cf = cf_h3.checkbox("Solo tallas con stock > 0", value=False, key="cf_solo_stk")
+            solo_stk_cf = cf_h3.checkbox("Solo tallas con stock > 0", value=False, key="cf_solo_stk")
 
             skus_cf_df, grupos_cf = _preparar_grupos_skus(df_sku, filtro_gen_cf)
-            items_conteo_live = []
 
+            contadas_en_grupo_map = {}
+            for _, r_all in df_sku.iterrows():
+                sk_a = str(r_all["SKU"])
+                teor_a = int(r_all["STOCK_NUEVO"] if cond_cf == "NUEVO" else r_all["STOCK_RECUPERADO"])
+                k_num = f"cf_num_{cf_nonce}_{sk_a}"
+                if k_num in st.session_state:
+                    v_dig = int(st.session_state[k_num])
+                    if v_dig != teor_a:
+                        grp_a = f"{r_all['PRENDA']}" if str(r_all["GENERO"]).upper() == "UNISEX" else f"{r_all['PRENDA']} ({r_all['GENERO']})"
+                        contadas_en_grupo_map[grp_a] = contadas_en_grupo_map.get(grp_a, 0) + 1
+
+            items_con_diff = []
             for _, gm in grupos_cf.iterrows():
                 g_nombre = gm["_GRUPO"]
                 g_icono = _icono_prenda(gm["PRENDA"], gm["CATEGORIA"])
                 df_g = skus_cf_df[skus_cf_df["_GRUPO"] == g_nombre].copy()
-                if solo_diff_cf:
+                if solo_stk_cf:
                     col_chk_stk = "STOCK_NUEVO" if cond_cf == "NUEVO" else "STOCK_RECUPERADO"
                     df_g = df_g[df_g[col_chk_stk] > 0]
                 if df_g.empty:
                     continue
 
-                skus_g = df_g["SKU"].tolist()
-                marcados_g = sum(1 for sk in skus_g if st.session_state.get(f"cf_chk_{cf_nonce}_{sk}", False))
+                n_cont_g = contadas_en_grupo_map.get(g_nombre, 0)
                 tot_g = int(df_g["STOCK_NUEVO" if cond_cf == "NUEVO" else "STOCK_RECUPERADO"].sum())
-                badge_g = f" — ✅ {marcados_g} talla(s) contada(s)" if marcados_g > 0 else f" (Sistema: {tot_g})"
+                badge_g = f" — ✅ {n_cont_g} talla(s) contada(s)" if n_cont_g > 0 else f" (Sistema: {tot_g})"
 
-                with st.expander(f"{g_icono} **{g_nombre}**{badge_g}", expanded=(marcados_g > 0)):
-                    lista_filas = list(df_g.iterrows())
-                    n_cols = 2 if len(lista_filas) > 1 else 1
-                    cols_grid = st.columns(n_cols)
-
-                    for idx_t, (_, rt) in enumerate(lista_filas):
+                with st.expander(f"{g_icono} **{g_nombre}**{badge_g}", expanded=(n_cont_g > 0)):
+                    for _, rt in df_g.iterrows():
                         sku_i = str(rt["SKU"])
                         talla_i = str(rt["TALLA"])
                         teorico_i = int(rt["STOCK_NUEVO"] if cond_cf == "NUEVO" else rt["STOCK_RECUPERADO"])
                         cpp_i = float(rt["COSTO_PROMEDIO"]) if cond_cf == "NUEVO" else 0.0
 
-                        with cols_grid[idx_t % n_cols]:
-                            marcado = st.checkbox(
-                                f"Talla **{talla_i}** (Sistema: {teorico_i})",
-                                key=f"cf_chk_{cf_nonce}_{sku_i}"
+                        row_l, row_r = st.columns([1.15, 1.35], vertical_alignment="center")
+                        with row_l:
+                            st.markdown(f"**Talla {talla_i}** · <span style='color:#64748B;'>Sistema: {teorico_i}</span>", unsafe_allow_html=True)
+                        with row_r:
+                            fisico_i = st.number_input(
+                                f"Cantidad física Talla {talla_i}",
+                                min_value=0,
+                                max_value=10000,
+                                value=teorico_i,
+                                step=1,
+                                label_visibility="collapsed",
+                                key=f"cf_num_{cf_nonce}_{sku_i}"
                             )
-                            if marcado:
-                                fisico_i = st.number_input(
-                                    f"Conteo físico Talla {talla_i}",
-                                    min_value=0, max_value=10000, value=teorico_i, step=1,
-                                    key=f"cf_qty_{cf_nonce}_{sku_i}"
-                                )
-                                diff_i = int(fisico_i) - teorico_i
-                                if diff_i != 0:
-                                    st.caption(f"⚖️ Ajuste: `{diff_i:+d}` und ({fmt_cop(abs(diff_i) * cpp_i)})")
-                                else:
-                                    st.caption("✅ Coincide con sistema (0 dif.)")
 
-                                items_conteo_live.append({
-                                    "sku": sku_i,
-                                    "prenda": str(rt["PRENDA"]),
-                                    "talla": talla_i,
-                                    "estado_prenda": cond_cf,
-                                    "teorico": teorico_i,
-                                    "fisico": int(fisico_i),
-                                    "diferencia": diff_i,
-                                    "impacto_sin_iva": int(round(abs(diff_i) * cpp_i))
-                                })
+                        diff_i = int(fisico_i) - teorico_i
+                        if diff_i != 0:
+                            items_con_diff.append({
+                                "sku": sku_i,
+                                "prenda": str(rt["PRENDA"]),
+                                "talla": talla_i,
+                                "estado_prenda": cond_cf,
+                                "teorico": teorico_i,
+                                "fisico": int(fisico_i),
+                                "diferencia": diff_i,
+                                "impacto_sin_iva": int(round(abs(diff_i) * cpp_i))
+                            })
 
             st.divider()
+
             obs_cf = st.text_input(
                 "Motivo / Soporte de la Toma Física *",
-                placeholder="Ej: Conteo físico en estantería verificado el 15/12/2026...",
+                placeholder="Ej: Conteo físico completo de bodega verificado hoy...",
                 key=f"cf_obs_{cf_nonce}"
             )
 
-            items_con_diff = [x for x in items_conteo_live if x["diferencia"] != 0]
-            if not items_conteo_live:
-                st.info("Despliega los artículos arriba y marca las casillas de las tallas contadas para ingresar su cantidad física real.")
-            elif not items_con_diff:
-                st.info("Las tallas marcadas coinciden exactamente con el saldo del sistema (`0` diferencia). Modifica la cantidad física de al menos una talla para enviar a aprobación.")
+            dict_cajas_actuales = {}
+            for k_s, v_s in st.session_state.items():
+                if str(k_s).startswith(f"cf_num_{cf_nonce}_"):
+                    sk_extraido = str(k_s).replace(f"cf_num_{cf_nonce}_", "", 1)
+                    dict_cajas_actuales[sk_extraido] = int(v_s)
+
+            if dict_cajas_actuales or obs_cf.strip():
+                _guardar_borrador_conteo_respaldo({
+                    "condicion": cond_cf,
+                    "obs": obs_cf.strip(),
+                    "cantidades": dict_cajas_actuales,
+                    "actualizado": datetime.now().strftime("%H:%M:%S")
+                })
+
+            b_respaldo = st.session_state.get("cf_borrador_guardado")
+            if b_respaldo and b_respaldo.get("actualizado"):
+                st.caption(f"🛡️ *Progreso guardado automáticamente en esta sesión/URL ({b_respaldo['actualizado']}) — no se pierde si minimizas o recargas.*")
+
+            if not items_con_diff:
+                st.info("Digita las cantidades físicas reales en las tallas que desees ajustar; aquí aparecerá el resumen final cuando hayas terminado todo.")
             else:
-                st.markdown("**📊 Resumen de Diferencias Detectadas para Enviar a Aprobación:**")
+                st.markdown("**📊 Resumen Final de Diferencias Detectadas (Listo para Revisar y Enviar):**")
                 for it_d in items_con_diff:
                     st.markdown(
                         f"- **{it_d['prenda']} — Talla {it_d['talla']}** (`{it_d['sku']}`): "
@@ -7019,46 +7082,76 @@ def render_tab_kardex_catalogo():
 
                 c_sub1, c_sub2 = st.columns([2.2, 1])
                 if c_sub1.button(
-                    "📤 Enviar Conteo a Aprobación (Administrador / Gerencia)",
+                    "📤 Enviar Conteo Final a Aprobación",
                     type="primary",
                     use_container_width=True,
-                    key=f"btn_enviar_cf_{cf_nonce}"
+                    key=f"btn_pre_enviar_cf_{cf_nonce}"
                 ):
                     if not obs_cf.strip():
+                        st.session_state.cf_confirmar_envio = False
                         st.error("Indica el motivo / soporte del conteo físico antes de enviarlo a aprobación.")
                     else:
-                        try:
-                            id_cnt = "CNT-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-                            obs_limpia = obs_cf.strip().replace("|", "/")
-                            b64_items = base64.b64encode(json.dumps(items_con_diff, ensure_ascii=False).encode("utf-8")).decode("utf-8")
-                            valor_param = f"PENDIENTE|{id_cnt}|{_hoy_str_py()}|{user['nombre']}|{len(items_con_diff)}|{obs_limpia}|{b64_items}"
+                        st.session_state.cf_confirmar_envio = True
 
-                            enviar_post_inv({
-                                "action": "update_parametro",
-                                "actor": user["nombre"],
-                                "clave": f"CONTEO_PEND_{id_cnt}",
-                                "valor": valor_param
-                            }, "⏳ Enviando notificación de conteo físico a Administrador y Gerencia...")
-
-                            for k in list(st.session_state.keys()):
-                                if k.startswith((f"cf_chk_{cf_nonce}_", f"cf_qty_{cf_nonce}_", f"cf_obs_{cf_nonce}", f"cf_cond_{cf_nonce}")):
-                                    del st.session_state[k]
-                            st.session_state.cf_form_nonce = cf_nonce + 1
-                            limpiar_cache()
-                            st.session_state.ultimo_aviso_cf = (
-                                f"📤 **Conteo físico {id_cnt} enviado a aprobación** ({len(items_con_diff)} talla(s) con diferencia). "
-                                "Los roles **Administrador** y **Gerencia** ya tienen la notificación activa para revisarlo."
-                            )
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"❌ Error enviando conteo a aprobación: {e}")
-
-                if c_sub2.button("🧹 Limpiar Selección", use_container_width=True, key=f"btn_clr_cf_{cf_nonce}"):
+                if c_sub2.button("🧹 Limpiar Todo el Conteo", use_container_width=True, key=f"btn_clr_cf_{cf_nonce}"):
                     for k in list(st.session_state.keys()):
-                        if k.startswith((f"cf_chk_{cf_nonce}_", f"cf_qty_{cf_nonce}_", f"cf_obs_{cf_nonce}", f"cf_cond_{cf_nonce}")):
+                        if k.startswith((f"cf_num_{cf_nonce}_", f"cf_obs_{cf_nonce}", f"cf_cond_{cf_nonce}", f"_cf_init_{cf_nonce}")):
                             del st.session_state[k]
+                    _limpiar_borrador_conteo()
                     st.session_state.cf_form_nonce = cf_nonce + 1
                     st.rerun()
+
+                if st.session_state.get("cf_confirmar_envio"):
+                    if not obs_cf.strip():
+                        st.session_state.cf_confirmar_envio = False
+                        st.error("Indica el motivo / soporte del conteo físico antes de enviarlo a aprobación.")
+                    else:
+                        with st.container(border=True):
+                            st.warning(
+                                f"⚠️ **¿Confirmas que ya terminaste todo el conteo y deseas enviar {len(items_con_diff)} diferencia(s) a aprobación "
+                                f"de Administrador y Gerencia?**"
+                            )
+                            cf_y, cf_n = st.columns(2)
+                            if cf_y.button(
+                                "✅ Sí, enviar a aprobación ahora",
+                                type="primary",
+                                use_container_width=True,
+                                key=f"btn_conf_yes_cf_{cf_nonce}"
+                            ):
+                                try:
+                                    id_cnt = "CNT-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+                                    obs_limpia = obs_cf.strip().replace("|", "/")
+                                    b64_items = base64.b64encode(json.dumps(items_con_diff, ensure_ascii=False).encode("utf-8")).decode("utf-8")
+                                    valor_param = f"PENDIENTE|{id_cnt}|{_hoy_str_py()}|{user['nombre']}|{len(items_con_diff)}|{obs_limpia}|{b64_items}"
+
+                                    enviar_post_inv({
+                                        "action": "update_parametro",
+                                        "actor": user["nombre"],
+                                        "clave": f"CONTEO_PEND_{id_cnt}",
+                                        "valor": valor_param
+                                    }, "⏳ Enviando conteo físico a aprobación de Administrador y Gerencia...")
+
+                                    for k in list(st.session_state.keys()):
+                                        if k.startswith((f"cf_num_{cf_nonce}_", f"cf_obs_{cf_nonce}", f"cf_cond_{cf_nonce}", f"_cf_init_{cf_nonce}")):
+                                            del st.session_state[k]
+                                    _limpiar_borrador_conteo()
+                                    st.session_state.cf_form_nonce = cf_nonce + 1
+                                    limpiar_cache()
+                                    st.session_state.ultimo_aviso_cf = (
+                                        f"📤 **Conteo físico {id_cnt} enviado a aprobación** ({len(items_con_diff)} talla(s) con diferencia). "
+                                        "Los roles **Administrador** y **Gerencia** ya tienen la notificación activa."
+                                    )
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"❌ Error enviando conteo a aprobación: {e}")
+
+                            if cf_n.button(
+                                "↩️ No, seguir editando",
+                                use_container_width=True,
+                                key=f"btn_conf_no_cf_{cf_nonce}"
+                            ):
+                                st.session_state.cf_confirmar_envio = False
+                                st.rerun()
 
 # ==============================================================================
 # PESTAÑA 8: ADMINISTRACIÓN, PROVEEDORES, USUARIOS Y AUDITORÍA
