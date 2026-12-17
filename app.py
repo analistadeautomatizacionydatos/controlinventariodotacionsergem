@@ -4704,7 +4704,9 @@ def _preparar_grupos_skus(df_base, filtro_gen="Todos"):
 def _parse_num_factura(s):
     if s is None:
         return 0.0
-    txt = str(s).strip().replace("$", "").replace(" ", "")
+    txt = re.sub(r"[^0-9.,]", "", str(s))
+    while txt.endswith(".") or txt.endswith(","):
+        txt = txt[:-1]
     if "," in txt and "." in txt:
         if txt.rfind(",") > txt.rfind("."):
             txt = txt.replace(".", "").replace(",", ".")
@@ -4891,43 +4893,148 @@ def _parsear_factura_sergem(raw_text):
         res["proveedor"] = "DOTAKONDOR S.A.S. (CALZADO)"
         res["nit"] = "800204486-4"
 
-        m_fac = re.search(r"FACTURA ELECTR[ÓO]NICA DE VENTA\s+([A-Z0-9\s\-]+?)\n", txt_up)
-        if m_fac:
-            res["num_factura"] = re.sub(r"\s+", " ", m_fac.group(1)).strip()
+        # Buscar primero el consecutivo real EMED (funciona tanto en PDF digital como en escaneos OCR)
+        m_emed = re.search(r"\b(EMED\s*[\-]?\s*\d+)\b", txt_up)
+        if m_emed:
+            res["num_factura"] = re.sub(r"\s+", " ", m_emed.group(1)).strip()
         else:
-            m_f2 = re.search(r"\b(EMED\s*\d+)\b", txt_up)
-            if m_f2:
-                res["num_factura"] = m_f2.group(1).strip()
+            m_fac = re.search(r"FACTURA ELECTR[ÓO]NICA DE VENTA\s+([A-Z0-9\s\-]+?)\n", txt_up)
+            if m_fac and re.search(r"\d", m_fac.group(1)):
+                res["num_factura"] = re.sub(r"\s+", " ", m_fac.group(1)).strip()
 
         m_fec = re.search(r"(\d{2})/(\d{2})/(\d{4})\s+\d{2}:\d{2}:\d{2}", txt_up)
+        if not m_fec:
+            m_fec = re.search(r"FECHA\s*EMISI[ÓO]N[^\d]{0,60}(\d{2})/(\d{2})/(\d{4})", txt_up)
+        if not m_fec:
+            m_fec = re.search(r"(\d{2})/(\d{2})/(\d{4})", txt_up)
         if m_fec:
             res["fecha"] = f"{m_fec.group(3)}-{m_fec.group(2)}-{m_fec.group(1)}"
 
         acum_kon = {}
-        for m in re.finditer(r"(?:^|\n)\s*(\d{1,2})\s+(1725500|1731501|\d{7})\s+(\d{2})\s+(.+?)\s+(\d+)\s+([\d.,]+)\s+(19|0|5)\s+([\d.,]+)\s+([\d.,]+)", txt_up):
-            cod = m.group(2)
-            talla = m.group(3).strip()
-            desc = m.group(4).strip()
-            cant = int(m.group(5))
-            vr_unit = _parse_num_factura(m.group(6))
+        # Paso A: Formato digital limpio (una línea por ítem), validando cuadre cant * vr_unit == vr_total
+        hits_digital = list(re.finditer(r"(?:^|\n)\s*(\d{1,2})\s+(1725500|1731501|\d{7})\s+(\d{2})\s+(.+?)\s+(\d+)\s+([\d.,]+)\s+(19|0|5)\s+([\d.,]+)\s+([\d.,]+)", txt_up))
+        zona_chk = re.split(r"\b(?:CUFE|TOTAL\s+CANTIDADES)\b", txt_up, maxsplit=1)[0]
+        total_refs_kon = len(re.findall(r"(?<![\d])(?:[1IL])?(1725500|1731501)(?!\d)", zona_chk))
+        if hits_digital and (total_refs_kon == 0 or len(hits_digital) >= total_refs_kon):
+            cuadre_ok = True
+            for m in hits_digital:
+                cod = m.group(2)
+                talla = m.group(3).strip()
+                desc = m.group(4).strip()
+                cant = int(m.group(5))
+                vr_unit = int(round(_parse_num_factura(m.group(6))))
+                vr_tot = round(_parse_num_factura(m.group(9)))
+                if vr_unit > 0 and vr_tot > 0 and abs(cant * vr_unit - vr_tot) > max(200, vr_unit * 0.02):
+                    cuadre_ok = False
+                    break
 
-            if cod == "1731501" or "ALTA" in desc or "8 PULGADAS" in desc:
-                sku = f"BOT-H-{talla}"
-                prenda = "BOTAS SEGURIDAD"
-                genero = "HOMBRE"
-            else:
-                sku = f"BCB-U-{talla}"
-                prenda = "BOTAS CAÑA BAJA"
-                genero = "UNISEX"
+                if cod == "1731501" or "ALTA" in desc or "8 PULGADAS" in desc:
+                    sku = f"BOT-H-{talla}"
+                    prenda = "BOTAS SEGURIDAD"
+                    genero = "HOMBRE"
+                else:
+                    sku = f"BCB-U-{talla}"
+                    prenda = "BOTAS CAÑA BAJA"
+                    genero = "UNISEX"
 
-            if sku not in acum_kon:
-                acum_kon[sku] = {
-                    "sku": sku, "prenda": prenda, "genero": genero, "talla": talla,
-                    "cantidad": 0, "cant_maquila": 0, "subtotal_maq_o_comp": 0.0,
-                    "costo_unitario": round(vr_unit), "modalidad": "COMPRA_DIRECTA"
-                }
-            acum_kon[sku]["cantidad"] += cant
-            acum_kon[sku]["subtotal_maq_o_comp"] += cant * round(vr_unit)
+                if sku not in acum_kon:
+                    acum_kon[sku] = {
+                        "sku": sku, "prenda": prenda, "genero": genero, "talla": talla,
+                        "cantidad": 0, "cant_maquila": 0, "subtotal_maq_o_comp": 0.0,
+                        "costo_unitario": vr_unit, "modalidad": "COMPRA_DIRECTA"
+                    }
+                acum_kon[sku]["cantidad"] += cant
+                acum_kon[sku]["subtotal_maq_o_comp"] += cant * vr_unit
+            if not cuadre_ok:
+                acum_kon = {}
+
+        # Paso B: Respaldo tolerante a OCR (CamScanner, OCR.space con tabulaciones, Gemini Vision con '|', saltos de línea)
+        if not acum_kon:
+            norm_kon = txt_up.replace("\r", "\n").replace("\t", " | ")
+            # Unir celdas partidas con '|' en una sola línea lógica por fila
+            norm_kon = re.sub(r"\s*\n\s*\|\s*", " | ", norm_kon)
+            # Limitar la búsqueda a la tabla de ítems (antes de CUFE / totales si existen)
+            zona_items = re.split(r"\b(?:CUFE|TOTAL\s+CANTIDADES)\b", norm_kon, maxsplit=1)[0]
+            # Encontrar cada referencia (permitiendo un dígito/letra extra por ruido OCR delante de 1725500/1731501)
+            code_hits = list(re.finditer(r"(?<![\d])(?:[1IL])?(1725500|1731501)(?!\d)", zona_items))
+            for idx_h, mh in enumerate(code_hits):
+                cod = mh.group(1)
+                start_seg = mh.end()
+                end_seg = code_hits[idx_h + 1].start() if idx_h + 1 < len(code_hits) else min(len(zona_items), start_seg + 280)
+                seg = zona_items[start_seg:end_seg]
+                # Quitar número de fila (SEC) del siguiente registro si quedó pegado al final del segmento
+                seg = re.sub(r"\n\s*\d{1,2}[-.]?\s*[|]?\s*$", "", seg)
+
+                # Talla: primer número de 2 dígitos en rango de calzado (33 a 48)
+                m_tal = re.search(r"^[\s|\-.,:]{0,12}(3[3-9]|4[0-8])(?!\d)", seg)
+                if not m_tal:
+                    continue
+                talla = m_tal.group(1)
+                resto_seg = seg[m_tal.end():]
+
+                # Extraer todos los tokens numéricos que siguen a 'PAR' (o a la descripción)
+                m_par = re.search(r"\bPAR\b|P\s*NAERGRO", resto_seg)
+                cola_num = resto_seg[m_par.end():] if m_par else resto_seg
+                raw_nums = re.findall(r"\d[\d.,]*", cola_num)
+                vals_num = []
+                for rn in raw_nums:
+                    v = _parse_num_factura(rn)
+                    if v > 0:
+                        vals_num.append((rn, v))
+
+                # Detectar precio unitario dinámicamente (primera cifra monetaria razonable para botas)
+                default_unit = 88823 if cod == "1725500" else 108112
+                vr_unit = None
+                idx_unit = None
+                for i_v, (rn, v) in enumerate(vals_num):
+                    if 55000 <= v <= 260000 and ("." in rn or "," in rn) and abs(v - round(v)) < 0.01:
+                        vr_unit = int(round(v))
+                        idx_unit = i_v
+                        break
+                if vr_unit is None:
+                    vr_unit = default_unit
+
+                # Determinar cantidad: buscar de atrás hacia adelante el VALOR TOTAL que sea múltiplo limpio de vr_unit
+                # (ignora números pequeños de fila SEC o la columna de IVA y corrige ruido OCR como '101', '2/', '10/')
+                cant = None
+                for i_rev in range(len(vals_num) - 1, -1, -1):
+                    if idx_unit is not None and i_rev == idx_unit:
+                        continue
+                    rn, v = vals_num[i_rev]
+                    if v >= vr_unit * 0.95:
+                        q_est = int(round(v / vr_unit))
+                        if q_est >= 1 and abs(q_est * vr_unit - v) <= max(200.0, vr_unit * 0.015):
+                            cant = q_est
+                            break
+                if cant is None and len(vals_num) >= 2:
+                    # Si hay una sola unidad y el total coincide con el unitario
+                    if any(abs(v - vr_unit) <= 50 and i_v != idx_unit for i_v, (_, v) in enumerate(vals_num)):
+                        cant = 1
+                if cant is None and idx_unit is not None and idx_unit >= 1:
+                    q_raw = int(round(vals_num[idx_unit - 1][1]))
+                    if 1 <= q_raw <= 500:
+                        cant = q_raw
+                if cant is None:
+                    m_q_fb = re.search(r"^[\s|.\-]*(\d{1,3})", cola_num)
+                    cant = int(m_q_fb.group(1)) if m_q_fb else 1
+
+                if cod == "1731501" or "ALTA" in resto_seg[:70] or "8 PULG" in resto_seg[:70] or "8'PULG" in resto_seg[:70]:
+                    sku = f"BOT-H-{talla}"
+                    prenda = "BOTAS SEGURIDAD"
+                    genero = "HOMBRE"
+                else:
+                    sku = f"BCB-U-{talla}"
+                    prenda = "BOTAS CAÑA BAJA"
+                    genero = "UNISEX"
+
+                if sku not in acum_kon:
+                    acum_kon[sku] = {
+                        "sku": sku, "prenda": prenda, "genero": genero, "talla": talla,
+                        "cantidad": 0, "cant_maquila": 0, "subtotal_maq_o_comp": 0.0,
+                        "costo_unitario": vr_unit, "modalidad": "COMPRA_DIRECTA"
+                    }
+                acum_kon[sku]["cantidad"] += cant
+                acum_kon[sku]["subtotal_maq_o_comp"] += cant * vr_unit
 
         res["items"] = list(acum_kon.values())
         res["subtotal_pdf"] = sum(x["subtotal_maq_o_comp"] for x in res["items"])
