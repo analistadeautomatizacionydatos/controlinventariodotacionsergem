@@ -460,6 +460,100 @@ def fmt_cop(val):
     except Exception:
         return "$0"
 
+def fmt_cop_dec(val):
+    """Formatea COP mostrando 2 decimales únicamente cuando existen centavos (ej. $21.199,20 / $80.300)."""
+    try:
+        v = round(float(val), 2)
+        if abs(v - round(v)) < 0.005:
+            return f"${int(round(v)):,}".replace(",", ".")
+        s = f"{v:,.2f}"
+        # Pasar de formato US (1,234.56) a CO (1.234,56)
+        return "$" + s.replace(",", "_").replace(".", ",").replace("_", ".")
+    except Exception:
+        return "$0"
+
+def _calcular_retenciones_factura(base_sin_iva, iva_pct, retefuente_pct=0.0, reteica_mil=0.0):
+    """Calcula IVA, Retefuente (% sobre base) y ReteICA (tarifa x 1.000 sobre base) sin afectar el costo CPP."""
+    base = round(float(base_sin_iva or 0.0), 2)
+    iva_val = round(base * (float(iva_pct or 0.0) / 100.0), 2)
+    total_bruto_iva = round(base + iva_val, 2)
+    rf_pct = max(0.0, float(retefuente_pct or 0.0))
+    ri_mil = max(0.0, float(reteica_mil or 0.0))
+    rf_val = round(base * (rf_pct / 100.0), 2)
+    ri_val = round(base * (ri_mil / 1000.0), 2)
+    tot_ret = round(rf_val + ri_val, 2)
+    neto_pagar = round(total_bruto_iva - tot_ret, 2)
+    return {
+        "base": base,
+        "iva_val": iva_val,
+        "total_bruto_iva": total_bruto_iva,
+        "retefuente_pct": rf_pct,
+        "retefuente": rf_val,
+        "reteica_mil": ri_mil,
+        "reteica": ri_val,
+        "total_retenciones": tot_ret,
+        "neto_a_pagar": neto_pagar
+    }
+
+def _parsear_retenciones_ingreso(id_ingreso, obs_str, params_dict, total_bruto_iva_fallback=0.0):
+    """Recupera Retefuente, ReteICA y Neto a Pagar desde Parametros (RET_FAC_*) o desde OBSERVACIONES ([RET])."""
+    key_p = f"RET_FAC_{str(id_ingreso).strip()}"
+    val_p = str((params_dict or {}).get(key_p, "")).strip()
+    if val_p:
+        pts = val_p.split("|")
+        if len(pts) >= 5:
+            try:
+                rf_p = float(pts[0])
+                rf_v = float(pts[1])
+                ri_m = float(pts[2])
+                ri_v = float(pts[3])
+                neto = float(pts[4])
+                return {
+                    "retefuente_pct": rf_p, "retefuente": rf_v,
+                    "reteica_mil": ri_m, "reteica": ri_v,
+                    "total_retenciones": round(rf_v + ri_v, 2),
+                    "neto_a_pagar": neto,
+                    "tiene_ret": (rf_v > 0 or ri_v > 0)
+                }
+            except Exception:
+                pass
+    obs = str(obs_str or "")
+    if "[RET]" in obs.upper():
+        def _extraer_co(pat):
+            m = re.search(pat, obs, re.IGNORECASE)
+            if not m:
+                return 0.0
+            t = m.group(1).strip().replace("$", "").replace(" ", "")
+            if "," in t and "." in t:
+                t = t.replace(".", "").replace(",", ".")
+            elif "," in t:
+                t = t.replace(",", ".")
+            else:
+                t = t.replace(".", "")
+            try:
+                return float(t)
+            except Exception:
+                return 0.0
+        rf_v = _extraer_co(r"Retefuente[^:]*:\s*\$?\s*([\d.,]+)")
+        ri_v = _extraer_co(r"ReteICA[^:]*:\s*\$?\s*([\d.,]+)")
+        neto = _extraer_co(r"Neto a Pagar:\s*\$?\s*([\d.,]+)")
+        if neto <= 0 and total_bruto_iva_fallback > 0:
+            neto = round(total_bruto_iva_fallback - rf_v - ri_v, 2)
+        return {
+            "retefuente_pct": 0.0, "retefuente": rf_v,
+            "reteica_mil": 0.0, "reteica": ri_v,
+            "total_retenciones": round(rf_v + ri_v, 2),
+            "neto_a_pagar": neto,
+            "tiene_ret": (rf_v > 0 or ri_v > 0)
+        }
+    return {
+        "retefuente_pct": 0.0, "retefuente": 0.0,
+        "reteica_mil": 0.0, "reteica": 0.0,
+        "total_retenciones": 0.0,
+        "neto_a_pagar": round(float(total_bruto_iva_fallback or 0.0), 2),
+        "tiene_ret": False
+    }
+
 def fecha_larga_es(d_obj):
     if isinstance(d_obj, str):
         dt = pd.to_datetime(d_obj, errors="coerce")
@@ -4848,11 +4942,30 @@ def _parsear_factura_sergem(raw_text):
         "num_factura": "",
         "fecha": "",
         "iva_pct": 19,
+        "retefuente_pct": 0.0,
+        "reteica_mil": 0.0,
+        "nota_sin_tallas": "",
         "es_tela": False,
         "telas": [],
         "items": [],
         "subtotal_pdf": 0.0
     }
+
+    # Extracción transversal de retenciones si aparecen en el resumen de la factura
+    m_rf_gen = re.search(r"RETEFUENTE[\s|:=]+(\d+(?:[.,]\d+)?)\s*%", txt_up)
+    if m_rf_gen:
+        try:
+            res["retefuente_pct"] = float(m_rf_gen.group(1).replace(",", "."))
+        except Exception:
+            pass
+    m_ri_gen = re.search(r"RETEICA[\s|:=]+(\d+(?:[.,]\d+)?)\b", txt_up)
+    if m_ri_gen:
+        try:
+            val_ri = float(m_ri_gen.group(1).replace(",", "."))
+            if 0.1 <= val_ri <= 25.0:
+                res["reteica_mil"] = val_ri
+        except Exception:
+            pass
 
     # 1. BELLATELA S.A.S. (TELAS)
     if "800138082" in txt_up or "BELLATELA" in txt_up:
@@ -5117,6 +5230,32 @@ def _parsear_factura_sergem(raw_text):
         res["subtotal_pdf"] = sum(x["subtotal_maq_o_comp"] for x in res["items"])
         return res
 
+    # 3B. DOTACIONES BURCOA S.A.S.
+    if "901047003" in txt_up or "901.047.003" in txt_up or "BURCOA" in txt_up:
+        res["proveedor"] = "DOTACIONES BURCOA S.A.S."
+        res["nit"] = "901.047.003-3"
+
+        m_fev = re.search(r"\b(FEV\s*[\-]?\s*\d+)\b", txt_up)
+        if m_fev:
+            res["num_factura"] = re.sub(r"\s+", " ", m_fev.group(1)).strip()
+
+        m_fec_b = re.search(r"(\d{2})/(\d{2})/(\d{4})", txt_up)
+        if m_fec_b:
+            res["fecha"] = f"{m_fec_b.group(3)}-{m_fec_b.group(2)}-{m_fec_b.group(1)}"
+
+        # Detectar si la línea agrupa prendas sin desglose de tallas (ej. CAMISA OXFORD ML M131021 | 73.00 | 44,000.00)
+        m_lin_b = re.search(r"(CAMISA[^\n]{0,60}|PANTAL[ÓO]N[^\n]{0,60})\s+(\d+(?:[.,]\d+)?)\s+([\d.,]+)", txt_up)
+        if m_lin_b:
+            desc_b = re.sub(r"\s+", " ", m_lin_b.group(1)).strip()
+            q_b = int(round(_parse_num_factura(m_lin_b.group(2))))
+            u_b = int(round(_parse_num_factura(m_lin_b.group(3))))
+            res["subtotal_pdf"] = float(q_b * u_b)
+            res["nota_sin_tallas"] = (
+                f"La factura {res['num_factura'] or ''} agrupa **{q_b}x {desc_b}** @ {fmt_cop(u_b)} sin IVA **sin desglose de tallas**. "
+                "Marca manualmente la distribución por talla en la columna derecha (se aplicará Retefuente y ReteICA si ya quedaron detectadas)."
+            )
+        return res
+
     # 4. EXTRACTOR GENÉRICO PARA OTROS PROVEEDORES (NIT / N° FACTURA / FECHA)
     m_nit_g = re.search(r"NIT[:.\s]*([\d.,\-]+)", txt_up)
     if m_nit_g:
@@ -5176,13 +5315,43 @@ def _prorratear_tela_sobre_confeccion(items_conf, base_ox_sin_iva=0.0, base_mm_s
         resultado.append(nuevo)
     return resultado
 
+
+def _siguiente_id_proveedor(df_prv_in):
+    """Genera el siguiente código PRV-XXX consecutivo leyendo la hoja Proveedores."""
+    max_num = 0
+    if df_prv_in is not None and not df_prv_in.empty and "ID_PROV" in df_prv_in.columns:
+        for val in df_prv_in["ID_PROV"].astype(str):
+            m = re.search(r"(\d+)", val)
+            if m:
+                n = int(m.group(1))
+                if n > max_num:
+                    max_num = n
+    return f"PRV-{max_num + 1:03d}"
+
+def _proveedor_existe_en_maestra(df_prv_in, razon_social, nit_str=""):
+    """Verifica si el proveedor ya existe por NIT (normalizado) o por Razón Social."""
+    if df_prv_in is None or df_prv_in.empty:
+        return False
+    nit_norm = re.sub(r"[^0-9]", "", str(nit_str or ""))
+    rs_norm = re.sub(r"\s+", " ", str(razon_social or "").strip().upper())
+    if nit_norm and "NIT" in df_prv_in.columns:
+        for existing_nit in df_prv_in["NIT"].astype(str):
+            ex_n = re.sub(r"[^0-9]", "", existing_nit)
+            if ex_n and (ex_n == nit_norm or (len(nit_norm) >= 8 and ex_n.startswith(nit_norm[:9]))):
+                return True
+    if rs_norm and "RAZON_SOCIAL" in df_prv_in.columns:
+        for existing_rs in df_prv_in["RAZON_SOCIAL"].astype(str):
+            if re.sub(r"\s+", " ", existing_rs.strip().upper()) == rs_norm:
+                return True
+    return False
+
 def _limpiar_formulario_compra():
     old_n = st.session_state.get("com_form_nonce", 0)
     prefijos = (
         f"com_prov_{old_n}", f"com_prov_otro_{old_n}", f"com_nit_otro_{old_n}",
         f"com_nit_sel_{old_n}", f"com_tdoc_{old_n}", f"com_nfac_{old_n}",
         f"com_frec_{old_n}", f"com_req_asoc_{old_n}", f"com_iva_{old_n}",
-        f"com_file_{old_n}", f"com_obs_{old_n}",
+        f"com_retf_{old_n}", f"com_reica_{old_n}", f"com_file_{old_n}", f"com_obs_{old_n}",
         f"cchk_{old_n}_", f"cqty_{old_n}_", f"ccst_{old_n}_", f"cuni_{old_n}_"
     )
     for k in list(st.session_state.keys()):
@@ -5457,6 +5626,14 @@ def render_tab_compras():
                             if not pd.isna(dt_p):
                                 st.session_state[f"com_frec_{cnonce}"] = dt_p.date()
 
+                        rf_det = max([float(d.get("retefuente_pct", 0.0) or 0.0) for d in docs_prendas] or [0.0])
+                        ri_det = max([float(d.get("reteica_mil", 0.0) or 0.0) for d in docs_prendas] or [0.0])
+                        if rf_det > 0:
+                            st.session_state[f"com_retf_{cnonce}"] = round(rf_det, 2)
+                        if ri_det > 0:
+                            st.session_state[f"com_reica_{cnonce}"] = round(ri_det, 2)
+                        notas_sin_talla = [d.get("nota_sin_tallas", "") for d in docs_prendas if d.get("nota_sin_tallas")]
+
                         skus_validos = set(df_sku["SKU"].astype(str).tolist()) if not df_sku.empty else set()
                         skus_marcados_ok = 0
                         skus_no_hallados = []
@@ -5486,7 +5663,10 @@ def render_tab_compras():
                             "ox_base": ox_base_auto,
                             "mm_base": mm_base_auto,
                             "prorrateado": hubo_prorrateo,
-                            "no_hallados": skus_no_hallados
+                            "no_hallados": skus_no_hallados,
+                            "notas_sin_tallas": notas_sin_talla,
+                            "retefuente_pct": rf_det,
+                            "reteica_mil": ri_det
                         }
                         st.rerun()
 
@@ -5511,6 +5691,14 @@ def render_tab_compras():
                         )
                     if res_ocr.get("no_hallados"):
                         st.info("ℹ️ Tallas no halladas en `Maestra_SKU`: " + ", ".join(res_ocr["no_hallados"]))
+                elif res_ocr.get("notas_sin_tallas"):
+                    for nt in res_ocr["notas_sin_tallas"]:
+                        st.info(f"ℹ️ {nt}")
+                    if res_ocr.get("retefuente_pct", 0) > 0 or res_ocr.get("reteica_mil", 0) > 0:
+                        st.success(
+                            f"✅ Retenciones detectadas y precargadas: **Retefuente {res_ocr.get('retefuente_pct', 0):.2f}%** · "
+                            f"**ReteICA {res_ocr.get('reteica_mil', 0):.2f} × 1.000**."
+                        )
                 else:
                     st.warning("⚠️ No se detectaron líneas de prendas reconocibles en el archivo. Marca los artículos manualmente abajo.")
 
@@ -5542,7 +5730,22 @@ def render_tab_compras():
                 reqs_ab += ra["ID_REQ_COMPRA"].tolist()
             req_asoc = d4.selectbox("Asociar a Requisición (opcional)", reqs_ab, key=f"com_req_asoc_{cnonce}")
 
-            iva_pct = st.selectbox("IVA aplicado a la factura", [19, 0, 5], format_func=lambda x: f"{x}% IVA", key=f"com_iva_{cnonce}")
+            t1, t2, t3 = st.columns([0.95, 1.05, 1.15])
+            iva_pct = t1.selectbox("IVA factura", [19, 0, 5], format_func=lambda x: f"{x}%", key=f"com_iva_{cnonce}")
+            retefuente_pct = t2.number_input(
+                "Retefuente (%)",
+                min_value=0.0, max_value=20.0, value=0.0, step=0.1, format="%.2f",
+                help="Se calcula sobre la base sin IVA. Ej: 2.5% compras declarante, 3.5% no declarante, 4% servicios. No altera el costo CPP del inventario.",
+                key=f"com_retf_{cnonce}"
+            )
+            reteica_mil = t3.number_input(
+                "ReteICA (× 1.000)",
+                min_value=0.0, max_value=25.0, value=0.0, step=0.1, format="%.2f",
+                help="Tarifa por mil sobre la base sin IVA. Ej: 6.6 en Cali para confección de prendas (Act. 1410). No altera el costo CPP.",
+                key=f"com_reica_{cnonce}"
+            )
+            if retefuente_pct > 0 or reteica_mil > 0:
+                st.caption("ℹ️ *Las retenciones se descuentan del **Neto a Pagar** al proveedor; el costo CPP en bodega conserva la base unitaria sin IVA.*")
             obs_com = st.text_input("Observaciones de recepción", placeholder="Ej: Recibido en bodega...", key=f"com_obs_{cnonce}")
 
         with col_c2:
@@ -5655,12 +5858,27 @@ def render_tab_compras():
                         f"@ {fmt_cop(it['costo_unitario'])} = **{fmt_cop(lin)}**"
                     )
 
-                iva_val = sub_tot * (iva_pct / 100.0)
-                tot_fac = sub_tot + iva_val
+                calc_ret = _calcular_retenciones_factura(sub_tot, iva_pct, retefuente_pct, reteica_mil)
+                iva_val = calc_ret["iva_val"]
+                tot_fac = calc_ret["total_bruto_iva"]
+                rf_val = calc_ret["retefuente"]
+                ri_val = calc_ret["reteica"]
+                tot_ret = calc_ret["total_retenciones"]
+                neto_pagar = calc_ret["neto_a_pagar"]
+
+                linea_ret_html = ""
+                if tot_ret > 0:
+                    linea_ret_html = (
+                        f"<div style='margin-top:6px; padding-top:6px; border-top:1px dashed #CBD5E1;'>"
+                        f"<b>− Retefuente ({retefuente_pct:.2f}%):</b> -{fmt_cop_dec(rf_val)} &nbsp;|&nbsp; "
+                        f"<b>− ReteICA ({reteica_mil:.2f}‰):</b> -{fmt_cop_dec(ri_val)} &nbsp;|&nbsp; "
+                        f"<b style='color:#059669;'>NETO A PAGAR: {fmt_cop_dec(neto_pagar)}</b></div>"
+                    )
                 st.markdown(f"""
                 <div style="background:#F8FAFC; padding:10px 14px; border-radius:8px; border:1px solid #CBD5E1; margin:8px 0;">
-                    <b>Unidades:</b> {und_tot:,} &nbsp;|&nbsp; <b>Subtotal:</b> {fmt_cop(sub_tot)} &nbsp;|&nbsp;
-                    <b>IVA ({iva_pct}%):</b> {fmt_cop(iva_val)} &nbsp;|&nbsp; <b style="color:#D90429;">TOTAL FACTURA: {fmt_cop(tot_fac)}</b>
+                    <b>Unidades:</b> {und_tot:,} &nbsp;|&nbsp; <b>Subtotal (Base):</b> {fmt_cop_dec(sub_tot)} &nbsp;|&nbsp;
+                    <b>IVA ({iva_pct}%):</b> {fmt_cop_dec(iva_val)} &nbsp;|&nbsp; <b style="color:#D90429;">TOTAL BRUTO FACT.: {fmt_cop_dec(tot_fac)}</b>
+                    {linea_ret_html}
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -5673,6 +5891,13 @@ def render_tab_compras():
                             obs_guardar = obs_com.strip()
                             if "DISTRIDOSE" in prov_final.upper() and "BELLATELA" not in prov_final.upper() and "PENDIENTE TELA" not in obs_guardar.upper():
                                 obs_guardar = f"{obs_guardar} | [PENDIENTE TELA BELLATELA]".strip(" |")
+                            if tot_ret > 0:
+                                tag_ret = (
+                                    f"[RET] Retefuente {retefuente_pct:.2f}%: {fmt_cop_dec(rf_val)} | "
+                                    f"ReteICA {reteica_mil:.2f}x1000: {fmt_cop_dec(ri_val)} | "
+                                    f"Total Ret.: {fmt_cop_dec(tot_ret)} | Neto a Pagar: {fmt_cop_dec(neto_pagar)}"
+                                )
+                                obs_guardar = f"{obs_guardar} | {tag_ret}".strip(" |")
 
                             payload = {
                                 "action": "registrar_compra_ingreso",
@@ -5684,6 +5909,12 @@ def render_tab_compras():
                                 "num_factura": num_fac,
                                 "id_requisicion": "" if req_asoc.startswith("(") else req_asoc,
                                 "iva": round(iva_val),
+                                "retefuente_pct": round(float(retefuente_pct), 2),
+                                "retefuente": round(float(rf_val), 2),
+                                "reteica_mil": round(float(reteica_mil), 2),
+                                "reteica": round(float(ri_val), 2),
+                                "total_retenciones": round(float(tot_ret), 2),
+                                "total_a_pagar": round(float(neto_pagar), 2),
                                 "observaciones": obs_guardar,
                                 "items": items_compra_live
                             }
@@ -5703,12 +5934,56 @@ def render_tab_compras():
                                     payload["archivo_mime"] = "application/zip"
                                     payload["archivo_nombre"] = f"SOPORTES_{fac_slug}.zip"
 
+                            # Auto-registrar proveedor nuevo en la pestaña Proveedores si no existe
+                            prv_creado_msg = ""
+                            if not _proveedor_existe_en_maestra(df_prv, prov_final, nit_final):
+                                try:
+                                    nuevo_id_prv = _siguiente_id_proveedor(df_prv)
+                                    enviar_post_inv({
+                                        "action": "upsert_proveedor",
+                                        "actor": user["nombre"],
+                                        "data": {
+                                            "ID_PROV": nuevo_id_prv,
+                                            "RAZON_SOCIAL": prov_final,
+                                            "NIT": nit_final,
+                                            "CONTACTO": "",
+                                            "TELEFONO": "",
+                                            "CORREO": "",
+                                            "CIUDAD": "Cali",
+                                            "LEAD_TIME_PROM_DIAS": 10,
+                                            "CONDICION_PAGO": "Crédito / Contado",
+                                            "ACTIVO": "SI"
+                                        }
+                                    }, f"⏳ Registrando proveedor nuevo ({nuevo_id_prv}) en catálogo...")
+                                    prv_creado_msg = f" · Proveedor creado: **{nuevo_id_prv} ({prov_final})**"
+                                except Exception:
+                                    pass
+
                             res = enviar_post_inv(payload, "⏳ Registrando ingreso, recalculando CPP y subiendo soporte...")
+                            if tot_ret > 0 and res.get("id_ingreso"):
+                                val_ret_param = (
+                                    f"{float(retefuente_pct):.2f}|{float(rf_val):.2f}|"
+                                    f"{float(reteica_mil):.2f}|{float(ri_val):.2f}|"
+                                    f"{float(neto_pagar):.2f}|{user['nombre']}|{_hoy_str_py()}"
+                                )
+                                try:
+                                    enviar_post_inv({
+                                        "action": "update_parametro",
+                                        "actor": user["nombre"],
+                                        "clave": f"RET_FAC_{res['id_ingreso']}",
+                                        "valor": val_ret_param
+                                    }, "⏳ Guardando Retefuente y ReteICA de la factura...")
+                                except Exception:
+                                    pass
                             _limpiar_formulario_compra()
                             limpiar_cache()
+                            txt_ret_ok = (
+                                f" · Retenciones: -{fmt_cop_dec(tot_ret)} · **Neto a pagar: {fmt_cop_dec(neto_pagar)}**"
+                                if tot_ret > 0 else ""
+                            )
                             st.session_state.ultimo_aviso_compra = (
                                 f"✅ **Ingreso {res['id_ingreso']} registrado con éxito** ({res['total_unidades']:,} unidades · "
-                                f"Total {fmt_cop(res['total_factura'])}). Inventario y Costo Promedio Ponderado actualizados."
+                                f"Total factura {fmt_cop_dec(res['total_factura'])}{txt_ret_ok}{prv_creado_msg}). Inventario y CPP actualizados."
                             )
                             st.rerun()
                         except Exception as e:
@@ -5723,13 +5998,128 @@ def render_tab_compras():
         if df_com.empty:
             st.info("No hay ingresos por compra registrados todavía.")
         else:
-            cols_cm = [c for c in ["ID_INGRESO", "FECHA_RECEPCION", "PROVEEDOR", "TIPO_DOC", "NUM_FACTURA_REMISION", "ID_REQUISICION", "TOTAL_UNIDADES", "TOTAL_FACTURA", "USUARIO_REGISTRO", "LINK_DRIVE_SOPORTE"] if c in df_com.columns]
+            # Enriquecer tabla con Retefuente, ReteICA y Neto a Pagar (sin modificar Code.gs ni Sheets)
+            df_cm_view = df_com.iloc[::-1].copy()
+            rf_col, ri_col, neto_col = [], [], []
+            for _, r_cm in df_cm_view.iterrows():
+                id_i = str(r_cm.get("ID_INGRESO", "")).strip()
+                obs_i = str(r_cm.get("OBSERVACIONES", ""))
+                tot_i = float(pd.to_numeric(r_cm.get("TOTAL_FACTURA", 0), errors="coerce") or 0.0)
+                inf_r = _parsear_retenciones_ingreso(id_i, obs_i, PARAMS, total_bruto_iva_fallback=tot_i)
+                rf_col.append(inf_r["retefuente"])
+                ri_col.append(inf_r["reteica"])
+                neto_col.append(inf_r["neto_a_pagar"] if inf_r["tiene_ret"] else tot_i)
+            df_cm_view["RETEFUENTE"] = rf_col
+            df_cm_view["RETEICA"] = ri_col
+            df_cm_view["NETO_A_PAGAR"] = neto_col
+
+            cols_cm = [c for c in [
+                "ID_INGRESO", "FECHA_RECEPCION", "PROVEEDOR", "TIPO_DOC",
+                "NUM_FACTURA_REMISION", "TOTAL_UNIDADES", "TOTAL_FACTURA",
+                "RETEFUENTE", "RETEICA", "NETO_A_PAGAR", "USUARIO_REGISTRO", "LINK_DRIVE_SOPORTE"
+            ] if c in df_cm_view.columns]
             st.dataframe(
-                df_com[cols_cm].iloc[::-1],
+                df_cm_view[cols_cm],
                 use_container_width=True,
                 hide_index=True,
-                column_config={"LINK_DRIVE_SOPORTE": st.column_config.LinkColumn("Soporte Drive")}
+                column_config={
+                    "TOTAL_FACTURA": st.column_config.NumberColumn("Total Bruto Fact.", format="$%.2f"),
+                    "RETEFUENTE": st.column_config.NumberColumn("Retefuente", format="$%.2f"),
+                    "RETEICA": st.column_config.NumberColumn("ReteICA", format="$%.2f"),
+                    "NETO_A_PAGAR": st.column_config.NumberColumn("Neto a Pagar", format="$%.2f"),
+                    "LINK_DRIVE_SOPORTE": st.column_config.LinkColumn("Soporte Drive")
+                }
             )
+
+            # Panel rápido para aplicar / corregir Retefuente y ReteICA sobre una factura YA ingresada (ej. FEV 1849)
+            with st.expander("🧾 Aplicar o Editar Retefuente / ReteICA a una Factura Ya Registrada", expanded=False):
+                st.caption(
+                    "Úsalo cuando un ingreso ya fue guardado (no afecta stock ni costo promedio CPP — solo actualiza el valor neto a pagar al proveedor)."
+                )
+                opts_ret_idx = list(range(len(df_cm_view)))
+                sel_ri = st.selectbox(
+                    "Selecciona el ingreso registrado:",
+                    options=opts_ret_idx,
+                    format_func=lambda i: (
+                        f"{df_cm_view.iloc[i].get('ID_INGRESO', '')} — {df_cm_view.iloc[i].get('PROVEEDOR', '')} | "
+                        f"Fact. {df_cm_view.iloc[i].get('NUM_FACTURA_REMISION', '')} ({str(df_cm_view.iloc[i].get('FECHA_RECEPCION', ''))[:10]})"
+                    ),
+                    key=f"sel_ret_hist_{cnonce}"
+                )
+                r_sel_h = df_cm_view.iloc[sel_ri]
+                id_ing_h = str(r_sel_h.get("ID_INGRESO", "")).strip()
+                obs_h = str(r_sel_h.get("OBSERVACIONES", ""))
+                tot_h = float(pd.to_numeric(r_sel_h.get("TOTAL_FACTURA", 0), errors="coerce") or 0.0)
+                sub_raw = float(pd.to_numeric(r_sel_h.get("SUBTOTAL", 0), errors="coerce") or 0.0) if "SUBTOTAL" in r_sel_h.index else 0.0
+                iva_raw = float(pd.to_numeric(r_sel_h.get("IVA", 0), errors="coerce") or 0.0) if "IVA" in r_sel_h.index else 0.0
+
+                if sub_raw > 0:
+                    base_def_h = sub_raw
+                    iva_pct_h = round((iva_raw / sub_raw) * 100.0) if iva_raw > 0 else 0
+                elif tot_h > 0:
+                    base_def_h = round(tot_h / 1.19, 2)
+                    iva_pct_h = 19
+                else:
+                    base_def_h = 0.0
+                    iva_pct_h = 19
+
+                prev_ret_h = _parsear_retenciones_ingreso(id_ing_h, obs_h, PARAMS, total_bruto_iva_fallback=tot_h)
+                rh1, rh2, rh3, rh4 = st.columns([1.2, 0.85, 1.0, 1.05])
+                base_h_in = rh1.number_input(
+                    "Base Gravable Sin IVA ($)",
+                    min_value=0.0, value=float(base_def_h), step=1000.0, format="%.2f",
+                    key=f"rh_base_{id_ing_h}"
+                )
+                iva_h_in = rh2.selectbox(
+                    "IVA (%)",
+                    [19, 0, 5],
+                    index=[19, 0, 5].index(iva_pct_h) if iva_pct_h in (19, 0, 5) else 0,
+                    key=f"rh_iva_{id_ing_h}"
+                )
+                rf_h_in = rh3.number_input(
+                    "Retefuente (%)",
+                    min_value=0.0, max_value=20.0,
+                    value=float(prev_ret_h.get("retefuente_pct", 0.0) or 0.0),
+                    step=0.1, format="%.2f",
+                    key=f"rh_rf_{id_ing_h}"
+                )
+                ri_h_in = rh4.number_input(
+                    "ReteICA (× 1.000)",
+                    min_value=0.0, max_value=25.0,
+                    value=float(prev_ret_h.get("reteica_mil", 0.0) or 0.0),
+                    step=0.1, format="%.2f",
+                    key=f"rh_ri_{id_ing_h}"
+                )
+                calc_h = _calcular_retenciones_factura(base_h_in, iva_h_in, rf_h_in, ri_h_in)
+                st.info(
+                    f"**Vista previa {id_ing_h} ({r_sel_h.get('NUM_FACTURA_REMISION', '')}):** "
+                    f"Base `{fmt_cop_dec(calc_h['base'])}` + IVA `{fmt_cop_dec(calc_h['iva_val'])}` = `{fmt_cop_dec(calc_h['total_bruto_iva'])}`  \n"
+                    f"− Retefuente ({rf_h_in:.2f}%): **`-{fmt_cop_dec(calc_h['retefuente'])}`** &nbsp;|&nbsp; "
+                    f"− ReteICA ({ri_h_in:.2f}‰): **`-{fmt_cop_dec(calc_h['reteica'])}`** &nbsp;|&nbsp; "
+                    f"**Neto a Pagar: `{fmt_cop_dec(calc_h['neto_a_pagar'])}`**"
+                )
+                if st.button(f"💾 Guardar Retenciones en {id_ing_h}", type="primary", key=f"btn_save_rh_{id_ing_h}"):
+                    try:
+                        val_p_h = (
+                            f"{float(rf_h_in):.2f}|{float(calc_h['retefuente']):.2f}|"
+                            f"{float(ri_h_in):.2f}|{float(calc_h['reteica']):.2f}|"
+                            f"{float(calc_h['neto_a_pagar']):.2f}|{user['nombre']}|{_hoy_str_py()}"
+                        )
+                        enviar_post_inv({
+                            "action": "update_parametro",
+                            "actor": user["nombre"],
+                            "clave": f"RET_FAC_{id_ing_h}",
+                            "valor": val_p_h
+                        }, f"⏳ Guardando Retefuente y ReteICA para {id_ing_h}...")
+                        limpiar_cache()
+                        st.session_state.ultimo_aviso_compra = (
+                            f"✅ **Retenciones guardadas en {id_ing_h} ({r_sel_h.get('NUM_FACTURA_REMISION', '')}):** "
+                            f"Retefuente `-{fmt_cop_dec(calc_h['retefuente'])}` · ReteICA `-{fmt_cop_dec(calc_h['reteica'])}` · "
+                            f"**Neto a Pagar: `{fmt_cop_dec(calc_h['neto_a_pagar'])}`**. (Stock y CPP sin cambios)."
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Error guardando retenciones: {e}")
 
     # ==========================================================================
     # SUB-TAB 2: APLICAR FACTURA DE TELA (BELLATELA) A LOTE CONFECCIONADO
